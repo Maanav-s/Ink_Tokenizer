@@ -312,14 +312,22 @@ optional extras: `render` (Hershey-Fonts, Pillow), `model` and `demo`
     (`student-<run name>`, aliased `step-<step>`), so cluster checkpoints can
     be pulled onto the workstation (`push`/`pull`).
 - [demo_server.py](scripts/demo_server.py) — stylus demo (stdlib HTTP
-  server + [demo/index.html](scripts/demo/index.html)): the recognizer reads
-  what is written on the board, Claude replies in LaTeX limited to the
-  student's vocabulary (following a typed instruction, or suggesting the
-  right-hand side once an equals sign is written) along with a guessed box
-  for it, from the writing's bounding box, and the student's ink is drawn
-  into that box on the same board in blue. The Claude step needs the
-  `demo` extra (`anthropic`) and `ANTHROPIC_API_KEY` in `.env` (copy
-  `.env.example`) or the shell.
+  server + [demo/index.html](scripts/demo/index.html)): the board is cut
+  into lines of handwriting and the recognizer reads each line, Claude
+  replies in LaTeX limited to the student's vocabulary (following a typed
+  instruction, or, with Autocomplete on, suggesting what comes next after a
+  pause: the rest of the line or the next line), possibly over several lines,
+  along with where it goes relative to one line (continue it, or below,
+  above, right or left of it), and the student's ink is drawn there at the
+  user's text height on the same board in blue. Tapping the suggestion
+  keeps it; writing anything else dismisses it. A toolbar has a pen, a stroke eraser, pen colours and undo/redo. The student writes the reply a few tokens at
+  a time (`--chunk-tokens`) and, if it is a style student, in the style of
+  the user's own ink (`--style-guidance`). The heuristics (line splitting,
+  cutting the reply into chunks, laying chunks out by their typeset boxes,
+  placing the reply)
+  are in [demo_heuristics.py](scripts/demo_heuristics.py). The Claude step
+  needs the `demo` extra (`anthropic`) and `ANTHROPIC_API_KEY` in `.env`
+  (copy `.env.example`) or the shell.
 - Environment: uv on the host, with `.venv` synced to `uv.lock` (uv fetches
   Python 3.13 itself). The host needs a C compiler, because Triton builds its
   kernel launchers at runtime. The `model` extra pins torch 2.9 and prebuilt

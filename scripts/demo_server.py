@@ -1,29 +1,44 @@
-"""Demo: write an expression with a stylus, the recognizer reads it as LaTeX,
-Claude answers with LaTeX, and the student writes the answer as ink.
+"""Demo: write with a stylus, the recognizer reads it as LaTeX line by line,
+Claude answers with LaTeX, and the student writes the answer as ink in the
+user's style.
 
 Serves scripts/demo/index.html and three JSON endpoints the page calls in turn:
 
-  POST /api/read   {"strokes": [[[x, y], ...], ...]}   -> {"latex": ...}
-  POST /api/claude {"latex": ..., "instruction": ..., "box": ..., "board": ...}
-                                                       -> {"latex": ..., "box": ...}
-                   (without "instruction", Claude suggests the right-hand side once the LaTeX
-                   ends in =, and "latex" may be empty)
-  POST /api/write  {"latex": ...}                      -> {"strokes": [[[x, y], ...], ...]}
+  POST /api/read   {"strokes": [[[x, y], ...], ...]}
+                   -> {"lines": [{"latex", "box", "strokes": [stroke indices]}], "current": k}
+  POST /api/claude {"lines": [{"latex", "box"}], "current": k, "instruction": ..., "board_width": w}
+                   -> {"latex": ..., "place": ..., "line": k}
+                   (without "instruction", Claude suggests what comes next: the rest of line k,
+                   the one written last, or the next line, and "latex" may be empty)
+  POST /api/write  {"latex", "style_strokes", "lines", "place", "line", "board_width"}
+                   -> {"strokes": [...], "chunks": [...], "styled": bool}
 
-Strokes are in any unit with y down (the page sends canvas pixels); the
-written ink comes back in the student's own units, for the page to scale into
-its box. Boxes are {"left", "top", "right", "bottom"} in the page's units and
-the board is {"width", "height"}: the page sends the box around what was
-written, and Claude guesses the box its reply goes in, which the page draws
-the written ink into.
+The board is cut into lines of handwriting (demo_heuristics.split_lines), each
+read on its own, since the recognizer was trained on single lines; Claude sees
+them one per line, with their boxes. Claude's reply may span lines too. The
+student writes it a few tokens at a time (--chunk-tokens; demo_heuristics.
+split_reply), all chunks in one batch, and the chunks are laid out by their
+typeset boxes (demo_heuristics.layout_chunks), because the student degrades
+on long lines.
+
+A style student (scripts/style_flow_model.py) writes in the style of
+style_strokes, the user's own ink: each line of it becomes a reference ink,
+converted as the style corpus's inks were, and the style encoder's mean z
+conditions every chunk, so all chunks share one hand. Other students ignore it.
+
+Strokes are in any unit with y down (the page sends canvas pixels), and line
+boxes are {"left", "top", "right", "bottom"} in the same unit. Claude picks
+where its reply goes as a relation to one line (demo_heuristics.PLACES:
+continue it, below, above, right or left of it), and the written ink comes
+back placed there at the user's size (demo_heuristics.place_reply).
 
 /api/claude needs the `demo` extra and ANTHROPIC_API_KEY, from the shell or
 from a .env at the repository root (see .env.example). Claude is told the student's vocabulary, and a
 reply that uses other tokens is refused rather than written.
 
-Usage: python scripts/demo_server.py --student models/student/spline_flow/checkpoint.pt
+Usage: python scripts/demo_server.py --student models/student/<style run>/checkpoint.pt
            --recognizer models/recognizer/<run>/checkpoint.pt [--port 8000] [--device cuda]
-           [--model claude-opus-5-5]
+           [--model claude-opus-5-5] [--chunk-tokens 8] [--steps N] [--style-guidance 1.0]
 """
 import argparse
 import json
@@ -34,45 +49,74 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import numpy as np
 import torch
 
-from ink_corpus import MAX_TEXT, char_tokens, split_text
+from demo_heuristics import (PLACES, SPACING, chunk_tokens, drop_unmatched_braces, layout_chunks, line_box,
+                             place_reply, room, split_lines, split_reply, to_latex, visible_braces)
+from ink_corpus import MAX_TEXT, PAD, char_tokens, split_text
 from mathwriting_corpus import to_offsets
 from recognizer_model import Recognizer, ink_positions
 from sample_student import load_model
+from spline_corpus import fit_ink
+from style_flow_model import StyleSplineFlowStudent
 
 PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "demo", "index.html")
 ENV_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
 
 VOCABULARY = """Your whole reply is handwritten onto the board exactly as you send it, so work silently: never
 explain, show steps or reason in the reply, because every character of it ends up on the board. It is
-written by a model that can only write these LaTeX tokens (one per line), and at most {max_text} of them:
+written by a model that can only write these LaTeX tokens (one per line), and at most {max_text} of them
+per line of your reply:
 
 {vocabulary}"""
 
-PLACEMENT = """You are also given the board's size and the bounding box of the user's writing, in pixels with x to
-the right and y down. Give the box your reply is written into, as its left, top, right and bottom edges:
-where the user would write it, with symbols the same size as theirs, inside the board and not overlapping
-their writing. A right-hand side starts just right of the equals sign, which ends the writing, and is
-centered on the same line; anything else goes wherever it reads naturally next to what is written.
+PLACEMENT = """Each line comes with its bounding box in pixels (x to the right, y down), so you can see how the
+writing is laid out. Say where your reply goes as a place relative to one line (its number): "continue" writes
+it on that line, right after where it ends (a right-hand side, the rest of a term); "below" starts a new line
+under it, lined up with its left edge; "above" goes over it; "right" and "left" put it beside the line with a
+gap, as a separate note. A new line goes below the last line of the block it belongs to, so it doesn't land on
+writing further down. Your reply is written in the user's size and line spacing. Each line also says how many
+symbols fit after it, and on a new line below it, before the board's right edge: keep every line of the reply
+within its room, putting a reply that doesn't fit after a line below it instead, and breaking a long reply
+over several lines with newlines (not \\\\).
 """
 
-INSTRUCTION = """The user handwrote a math expression on a whiteboard, and a recognizer read it as the LaTeX below.
-Follow the user's instruction and reply with a single LaTeX expression and nothing else: no $ signs, no
-code fences, no words. """ + PLACEMENT + VOCABULARY
+INSTRUCTION = """The user handwrote on a whiteboard, and a recognizer read each line of it as the LaTeX below, one
+line of writing per line; words come as \\text{{...}}. Follow the user's instruction and reply with LaTeX and
+nothing else: no $ signs, no code fences. Put each line you would handwrite on its own line of the reply
+(separate them with newlines), keep lines short, and write any words inside \\text{{...}}. """ + PLACEMENT + VOCABULARY
 
-AUTOCOMPLETE = """The user is handwriting math on a whiteboard, and a recognizer read what they have written so far
-as the LaTeX below. It ends with an equals sign. Suggest the right-hand side, the way code autocomplete
-would: reply with only the LaTeX that goes after the equals sign, not what is already written, and nothing
-else: no $ signs, no code fences, no words. Give the form the user would most likely write next. A wrong
-suggestion is worse than none, so if you are not confident, reply with nothing. For example, for
-\\int_{{0}}^{{2}}x^{{3}}\\,dx= the whole reply is: 4
+AUTOCOMPLETE = """The user is handwriting on a whiteboard, and a recognizer read each line written so far as the
+LaTeX below; words come as \\text{{...}}. They paused, and you suggest what they would most likely write next,
+the way code autocomplete would. That can be the rest of the line they are writing (the right-hand side after
+an equals sign, a closing bracket, the rest of a word or a term) or the next line (the next step of a
+derivation, the next row or item continuing a pattern, a simplified form). Reply with only the new LaTeX, not
+what is already written, at most two short lines separated by a newline, and nothing else: no $ signs, no
+code fences, no explanation; any words go inside \\text{{...}}. A continuation of the current line is a
+single line. Suggest only what would be drawn: never a }} that only closes a LaTeX group (a drawn brace is \\}}). The recognizer's reading may be a little off, so read it as the user most
+plausibly meant it rather than literally. Suggest when what comes next is clear from the writing: a line
+ending in an equals sign, an unfinished term or bracket, a pattern that at least two lines or items have
+already set up, or the obvious next step of a derivation in progress. Do not suggest just because something
+could follow: a finished expression with no pattern or equals sign, a single line that could go many ways,
+or a guess at what the user wants to write about gets nothing. When unsure, reply with nothing; a missing
+suggestion costs little, an unwanted one interrupts. For example, for \\int_{{0}}^{{2}}x^{{3}}\\,dx= the whole reply is: 4
 """ + PLACEMENT + VOCABULARY
 
-BOX = {"type": "object", "properties": {edge: {"type": "number"} for edge in ("left", "top", "right", "bottom")},
-       "required": ["left", "top", "right", "bottom"], "additionalProperties": False}
+# Handwritten, \cos is just the letters cos, and the student has no tokens for these commands.
+OPERATOR_NAMES = {"sin", "cos", "tan", "cot", "sec", "csc", "arcsin", "arccos", "arctan", "sinh", "cosh",
+                  "tanh", "coth", "log", "ln", "lg", "exp", "lim", "liminf", "limsup", "max", "min", "sup",
+                  "inf", "det", "dim", "ker", "deg", "gcd", "arg", "hom", "Pr", "mod", "bmod"}
+# Handwritten, a bracket is just as tall as it needs to be: these commands only size the bracket after them.
+SIZING = {"\\left", "\\right", "\\big", "\\Big", "\\bigg", "\\Bigg", "\\bigl", "\\bigr", "\\Bigl",
+          "\\Bigr", "\\biggl", "\\biggr", "\\Biggl", "\\Biggr"}
+# Corpus wrappers that select a hand other than the human one.
+HIDDEN_TOKENS = {"\\typeset"}
+
 # At low effort Claude sometimes works the answer out in its reply; fixed fields leave no room for that.
 REPLY_FORMAT = {"type": "json_schema", "schema": {"type": "object",
-                                                  "properties": {"latex": {"type": "string"}, "box": BOX},
-                                                  "required": ["latex", "box"], "additionalProperties": False}}
+                                                  "properties": {"latex": {"type": "string"},
+                                                                 "place": {"type": "string", "enum": list(PLACES)},
+                                                                 "line": {"type": "integer"}},
+                                                  "required": ["latex", "place", "line"],
+                                                  "additionalProperties": False}}
 
 
 def load_env(path):
@@ -86,10 +130,17 @@ def load_env(path):
             os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
 
 
+def as_arrays(strokes):
+    return [np.asarray(s, dtype=np.float64).reshape(-1, 2) for s in strokes]
+
+
 class Demo:
     def __init__(self, args):
         self.device = args.device
         self.model = args.model
+        self.chunk_tokens = args.chunk_tokens
+        self.style_guidance = args.style_guidance
+        self.steps = args.steps
 
         rec_ckpt = torch.load(args.recognizer, map_location=self.device, weights_only=False)
         self.recognizer = Recognizer(**rec_ckpt["config"]).to(self.device)
@@ -104,39 +155,63 @@ class Demo:
         self.tokenizer = student_ckpt["meta"].get("tokenizer", "char")
         self.mu = np.array(student_ckpt["meta"]["mu"])
         self.std = np.array(student_ckpt["meta"]["std"])
+        self.student_spacing = student_ckpt["meta"].get("spacing", 0.1)
+        self.styled = isinstance(self.student, StyleSplineFlowStudent)
+        if self.styled:
+            train_args = student_ckpt["args"]
+            self.refs, self.ref_points = train_args["refs"], train_args["ref_points"]
         self.client = None
+        print(f"student: {args.student} ({student_ckpt.get('architecture')}, step {student_ckpt.get('step')}); "
+              f"recognizer: {args.recognizer} (step {rec_ckpt.get('step')})", flush=True)
 
     def autocast(self):
         return torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.device.startswith("cuda"))
 
     @torch.no_grad()
-    def read(self, strokes):
-        offsets = to_offsets([np.asarray(s, dtype=np.float64).reshape(-1, 2) for s in strokes], self.spacing)
+    def read_line(self, strokes):
+        offsets = to_offsets(strokes, self.spacing)
         if offsets is None:
-            raise ValueError("no ink to read")
+            return ""
         offsets = torch.from_numpy(offsets).unsqueeze(0).to(self.device)
         ink_len = torch.tensor([offsets.shape[1]], device=self.device)
         # to_offsets gives raw offsets, so ink_positions has nothing to denormalize.
         ink = ink_positions(offsets, ink_len, torch.zeros(3, device=self.device), torch.ones(3, device=self.device))
         with self.autocast():
             ids = self.recognizer.read(ink, ink_len)[0]
-        return "".join(self.rec_charset[t - 2] for t in ids)
+        return to_latex(visible_braces([self.rec_charset[t - 2] for t in ids]))
 
-    def ask_claude(self, latex, instruction, box, board):
-        """The reply's LaTeX and the box Claude puts it in. With no instruction, Claude suggests the
-        right-hand side of LaTeX that ends in =, and may reply with nothing."""
+    def read(self, strokes):
+        """Each line of the board, top to bottom, and which line holds the last stroke."""
+        strokes = as_arrays(strokes)
+        if not strokes:
+            raise ValueError("no ink to read")
+        lines = split_lines(strokes)
+        out = [{"latex": self.read_line([strokes[i] for i in line]), "box": line_box(strokes, line),
+                "strokes": line} for line in lines]
+        current = next(k for k, line in enumerate(lines) if len(strokes) - 1 in line)
+        return {"lines": out, "current": current}
+
+    def ask_claude(self, lines, current, instruction, board_width):
+        """The reply's LaTeX (lines separated by newlines), and where Claude puts it: a place
+        (PLACES) relative to a line (0-based). With no instruction, Claude suggests what comes
+        next, and may reply with nothing."""
         import anthropic
 
-        if instruction is None and not latex.rstrip().endswith("="):
-            return {"latex": "", "box": None}
+        if instruction is None and not any(line["latex"].strip() for line in lines):
+            return {"latex": "", "place": "below", "line": current}
         if self.client is None:
             self.client = anthropic.Anthropic()
         prompt = AUTOCOMPLETE if instruction is None else INSTRUCTION
-        system = prompt.format(max_text=MAX_TEXT, vocabulary="\n".join(self.student_token))
-        content = (f"Board: {board['width']:.0f} x {board['height']:.0f}\n"
-                   f"Writing's box: left {box['left']:.0f}, top {box['top']:.0f}, "
-                   f"right {box['right']:.0f}, bottom {box['bottom']:.0f}\n\nLaTeX: {latex}")
-        if instruction is not None:
+        vocabulary = [t for t in self.student_token if t not in HIDDEN_TOKENS and not t.isspace()]
+        system = prompt.format(max_text=MAX_TEXT, vocabulary="\n".join(vocabulary))
+        content = "\n".join(
+            f"Line {k + 1} (box left {b['left']:.0f}, top {b['top']:.0f}, right {b['right']:.0f}, "
+            f"bottom {b['bottom']:.0f}; room for {after} symbols after it, {below} on a new line below it): "
+            f"{line['latex']}" for k, (line, (after, below)) in enumerate(zip(lines, room(lines, board_width)))
+            for b in [line["box"]])
+        if instruction is None:
+            content += f"\n\nThe user is writing line {current + 1}."
+        else:
             content = f"Instruction: {instruction}\n\n{content}"
         # Haiku has no server-side refusal fallback.
         fallback = {} if self.model.startswith("claude-haiku") else {
@@ -152,25 +227,92 @@ class Demo:
         if response.stop_reason == "refusal":
             raise ValueError("Claude declined to answer")
         reply = json.loads("".join(b.text for b in response.content if b.type == "text"))
-        reply["latex"] = re.sub(r"^\$+|\$+$", "", reply["latex"].strip().strip("`").strip()).strip()
+        reply_lines = [re.sub(r"^\$+|\$+$", "", line.strip().strip("`").strip()).strip()
+                       for line in re.split(r"\n|\\\\", reply["latex"])]
+        reply_lines = [to_latex(drop_unmatched_braces(split_text(line, self.tokenizer))) for line in reply_lines]
+        reply["latex"] = "\n".join(line for line in reply_lines if line.strip())
+        reply["line"] = min(max(reply["line"] - 1, 0), len(lines) - 1)
         return reply
 
+    def tokens(self, line):
+        out, sized = [], False
+        for t in split_text(line, self.tokenizer):
+            if t not in self.student_token and t in SIZING:
+                sized = True
+                continue
+            # \left. and \right. size an empty delimiter, which has no ink.
+            if not (sized and t == "."):
+                if t not in self.student_token and t[1:] in OPERATOR_NAMES:
+                    out.extend(t[1:])
+                else:
+                    out.append(t)
+            sized = False
+        return out
+
     @torch.no_grad()
-    def write(self, latex):
-        tokens = split_text(latex, self.tokenizer)
-        unknown = sorted({t for t in tokens if t not in self.student_token})
+    def style(self, strokes):
+        """The style encoder's mean z (1, z_dim) for the user's ink, or None. Each line, up to the
+        student's reference count (the most recently written first), is one reference ink,
+        converted as the style corpus's inks were: scaled by the median stroke size, resampled,
+        normalized, fit with splines, and cut to the middle ref_points control points."""
+        strokes = as_arrays(strokes)
+        if not self.styled or not strokes:
+            return None
+        lines = sorted(split_lines(strokes), key=max, reverse=True)[:self.refs]
+        refs = []
+        for line in lines:
+            offsets = to_offsets([strokes[i] for i in line], self.student_spacing)
+            if offsets is None or len(offsets) < 2:
+                continue
+            control, _, _ = fit_ink((offsets - self.mu) / self.std, np.zeros(len(offsets), dtype=np.int64),
+                                    self.student.points_per_control, self.mu[:2], self.std[:2])
+            start = max(0, (len(control) - self.ref_points) // 2)
+            refs.append(control[start:start + self.ref_points])
+        if not refs:
+            return None
+        ref_offsets = torch.zeros(len(refs), max(map(len, refs)), 3)
+        for k, r in enumerate(refs):
+            ref_offsets[k, :len(r)] = torch.from_numpy(r)
+        ref_len = torch.tensor([len(r) for r in refs])
+        owner = torch.zeros(len(refs), dtype=torch.long)
+        with self.autocast():
+            mu, _ = self.student.encode_style(ref_offsets.to(self.device), ref_len.to(self.device),
+                                              owner.to(self.device), 1)
+        return mu.float()
+
+    @torch.no_grad()
+    def write(self, latex, style_strokes, board_lines, place, line, board_width):
+        lines = [self.tokens(line) for line in latex.split("\n") if line.strip()]
+        unknown = sorted({t for line in lines for t in line if t not in self.student_token and t not in SPACING})
         if unknown:
             raise ValueError(f"the student cannot write {' '.join(unknown)}")
-        if not tokens or len(tokens) > MAX_TEXT:
-            raise ValueError(f"the student writes 1 to {MAX_TEXT} tokens, not {len(tokens)}")
-        text = torch.tensor([[self.student_token[t] for t in tokens]], device=self.device)
-        text_len = torch.tensor([len(tokens)], device=self.device)
+        if not lines:
+            raise ValueError("nothing to write")
+        chunks = split_reply(lines, self.chunk_tokens)
+        flat = [chunk_tokens(c) for line in chunks for c in line]
+        too_long = [to_latex(t) for t in flat if len(t) > MAX_TEXT]
+        if too_long:
+            raise ValueError(f"the student writes at most {MAX_TEXT} tokens at once: {too_long[0]}")
+
+        width = max(map(len, flat))
+        text = torch.tensor([[PAD] * (width - len(t)) + [self.student_token[x] for x in t] for t in flat],
+                            device=self.device)
+        text_len = torch.tensor([len(t) for t in flat], device=self.device)
+        z = self.style(style_strokes)
+        kwargs = {"steps": self.steps}
+        if z is not None:
+            kwargs.update(cond=self.student.style_cond(z.expand(len(flat), -1)), style_guidance=self.style_guidance)
         with self.autocast():
-            offsets, _, _ = self.student.sample(text, text_len, 0.0)[0]
-        offsets = offsets.float().numpy()
-        xy = np.cumsum(offsets[:, :2] * self.std[:2] + self.mu[:2], axis=0)
-        ends = np.flatnonzero(offsets[:, 2] > 0.5) + 1
-        return [stroke.round(4).tolist() for stroke in np.split(xy, ends) if len(stroke)]
+            written = self.student.sample(text, text_len, 0.0, **kwargs)
+        inks = []
+        for offsets, _, _ in written:
+            offsets = offsets.float().numpy()
+            xy = np.cumsum(offsets[:, :2] * self.std[:2] + self.mu[:2], axis=0)
+            ends = np.flatnonzero(offsets[:, 2] > 0.5) + 1
+            inks.append([s for s in np.split(xy, ends) if len(s)])
+        placed = place_reply(layout_chunks(chunks, inks), board_lines, place, line, board_width)
+        return {"strokes": [s.round(4).tolist() for s in placed], "chunks": [to_latex(t) for t in flat],
+                "styled": z is not None}
 
 
 def handler(demo):
@@ -194,12 +336,13 @@ def handler(demo):
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             try:
                 if self.path == "/api/read":
-                    self.send(200, {"latex": demo.read(request["strokes"])})
+                    self.send(200, demo.read(request["strokes"]))
                 elif self.path == "/api/claude":
-                    self.send(200, demo.ask_claude(request["latex"], request.get("instruction"),
-                                                   request["box"], request["board"]))
+                    self.send(200, demo.ask_claude(request["lines"], request["current"], request.get("instruction"),
+                                                   request["board_width"]))
                 elif self.path == "/api/write":
-                    self.send(200, {"strokes": demo.write(request["latex"])})
+                    self.send(200, demo.write(request["latex"], request.get("style_strokes", []), request["lines"],
+                                              request["place"], request["line"], request["board_width"]))
                 else:
                     self.send(404, {"error": "not found"})
             except Exception as e:
@@ -210,12 +353,17 @@ def handler(demo):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--student", required=True, help="text-to-ink student checkpoint (default kind: spline flow)")
+    ap.add_argument("--student", required=True, help="text-to-ink student checkpoint (best: a style spline flow)")
     ap.add_argument("--recognizer", required=True, help="ink-to-LaTeX recognizer checkpoint")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--model", default="claude-opus-5-5", help="Claude model for /api/claude")
+    ap.add_argument("--chunk-tokens", type=int, default=8,
+                    help="most tokens (characters, for words) the student writes at once")
+    ap.add_argument("--steps", type=int, help="Euler steps the student samples with (default: the checkpoint's)")
+    ap.add_argument("--style-guidance", type=float, default=1.0,
+                    help="style guidance scale for a style student (see sample_style.py)")
     args = ap.parse_args()
     load_env(ENV_FILE)
     demo = Demo(args)

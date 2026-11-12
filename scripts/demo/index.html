@@ -5,34 +5,63 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Ink Demo</title>
 <style>
-  :root { --bg: #f6f6f4; --panel: #fff; --ink: #1b1b1b; --muted: #6b6b6b; --line: #d9d9d4; --accent: #2457c5; --suggestion: #1f6feb; --error: #b3261e; }
+  :root { --bg: #f6f6f4; --panel: #fff; --ink: #1b1b1b; --muted: #6b6b6b; --line: #d9d9d4; --accent: #2457c5; --suggestion: #1f6feb; --error: #b3261e; --line-box: #e0a030; }
   * { box-sizing: border-box; }
-  body { margin: 0; padding: 16px; background: var(--bg); color: var(--ink); font: 15px/1.4 system-ui, sans-serif; }
-  .box { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px; }
-  canvas { display: block; width: 100%; height: 480px; border: 1px dashed var(--line); border-radius: 6px; touch-action: none; }
-  .controls { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
-  input[type=text] { flex: 1; min-width: 200px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; font: inherit; }
+  body { margin: 0; padding: 16px; background: var(--bg); color: var(--ink); font: 16px/1.4 system-ui, sans-serif; }
+  /* Long-press on iPad otherwise selects text or opens the magnifier mid-stroke. */
+  body { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  /* The board takes whatever height the controls leave, however many rows they wrap to. */
+  body { height: 100vh; height: 100dvh; display: flex; flex-direction: column; }
+  .box { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px; }
+  .board-area { flex: 1; min-height: 240px; position: relative; }
+  /* Positioned absolutely so its pixel buffer, resized on every fit(), can't feed back into the layout. */
+  canvas { position: absolute; inset: 0; display: block; width: 100%; height: 100%; border: 1px dashed var(--line); border-radius: 6px; touch-action: none; }
+  .controls { display: flex; gap: 10px; margin-top: 12px; flex-wrap: wrap; align-items: center; }
+  input[type=text] { flex: 1; min-width: 200px; min-height: 44px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; font: inherit; -webkit-user-select: text; user-select: text; }
   input[type=text]:disabled { opacity: 0.5; }
-  .toggle { display: flex; align-items: center; gap: 6px; }
-  button { padding: 6px 14px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); font: inherit; cursor: pointer; }
+  .toggle { display: flex; align-items: center; gap: 6px; min-height: 44px; }
+  .toggle input { width: 20px; height: 20px; }
+  button { min-height: 44px; min-width: 72px; padding: 8px 16px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--ink); font: inherit; cursor: pointer; }
   button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
   button:disabled { opacity: 0.5; cursor: default; }
-  .latex { margin-top: 8px; font-family: ui-monospace, monospace; font-size: 13px; min-height: 1.4em; word-break: break-all; }
+  /* Fixed heights, scrolling when longer: a readout that grew would shrink the board under the pen. */
+  .latex { flex: none; height: 2.8em; overflow-y: auto; margin-top: 8px; font-family: ui-monospace, monospace; font-size: 13px; line-height: 1.4; word-break: break-all; white-space: pre-wrap; }
   #reply { color: var(--suggestion); }
-  #status { margin-top: 12px; color: var(--muted); min-height: 1.4em; }
+  #status { flex: none; height: 2.8em; overflow-y: auto; line-height: 1.4; margin-top: 12px; color: var(--muted); }
   #status.error { color: var(--error); }
+  /* One row that scrolls rather than wraps, so its height never changes under the pen. */
+  .tools { flex: none; display: flex; gap: 8px; align-items: center; margin-bottom: 10px; overflow-x: auto; }
+  .tools .sep { width: 1px; align-self: stretch; background: var(--line); margin: 0 4px; }
+  button.tool[aria-pressed=true] { border-color: var(--accent); color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+  button.swatch { min-width: 44px; width: 44px; padding: 0; display: grid; place-items: center; }
+  button.swatch span { width: 24px; height: 24px; border-radius: 50%; background: var(--c); }
+  button.swatch[aria-pressed=true] { box-shadow: inset 0 0 0 2px var(--c); border-color: var(--c); }
 </style>
 </head>
 <body>
 <div class="box">
-  <canvas id="board"></canvas>
+  <div class="tools">
+    <button class="tool" id="pen" aria-pressed="true">Pen</button>
+    <button class="tool" id="eraser" aria-pressed="false">Eraser</button>
+    <span class="sep"></span>
+    <span id="swatches"></span>
+    <span class="sep"></span>
+    <button id="undo">Undo</button>
+    <button id="redo" disabled>Redo</button>
+    <button id="clear">Clear</button>
+  </div>
+  <div class="board-area"><canvas id="board"></canvas></div>
   <div class="latex">read: <span id="read"></span></div>
   <div class="latex">claude: <span id="reply"></span></div>
+  <div class="latex">writer: <span id="chunks"></span></div>
 </div>
 <div class="controls">
   <label class="toggle"><input type="checkbox" id="autocomplete"> Autocomplete</label>
+  <label class="toggle"><input type="checkbox" id="autosend" checked> Auto-send</label>
+  <label class="toggle"><input type="checkbox" id="mystyle" checked> Match my style</label>
+  <label class="toggle"><input type="checkbox" id="showlines" checked> Show lines</label>
   <input type="text" id="instruction" value="Simplify this expression.">
-  <button id="clear">Clear</button>
+  <button id="keep" disabled>Keep</button>
   <button id="send" class="primary">Send</button>
 </div>
 <div id="status"></div>
@@ -44,9 +73,43 @@ const autocomplete = document.getElementById("autocomplete");
 const instruction = document.getElementById("instruction");
 autocomplete.onchange = () => { instruction.disabled = autocomplete.checked; };
 let strokes = [];
+// Parallel to strokes: false for a kept suggestion, so the writer's own ink never sets the style.
+let fromUser = [];
+// Parallel to strokes. Only the page sees colours; the server gets the bare strokes.
+let colors = [];
+// Blue is left out: it marks a suggestion.
+const COLORS = ["#1b1b1b", "#c62828", "#2e7d32", "#7b3fbf", "#e07000"];
+let penColor = COLORS[0];
+let tool = "pen";
+// Pen strokes within this distance of the eraser's path are erased whole.
+const ERASE_PX = 12;
+// The lines the server found on the last read, outlined on the board.
+let lines = [];
+const showLines = document.getElementById("showlines");
+showLines.onchange = () => redraw();
 let current = null;
-// {strokes, box}: the student's ink, drawn into the box Claude chose.
+// {strokes}: the student's ink, already placed on the board by the server.
 let suggestion = null;
+const autosend = document.getElementById("autosend");
+const PAUSE_MS = 450;
+// Bumped on every change to the board, so a reply to an older board is thrown away.
+let edits = 0;
+const keepButton = document.getElementById("keep");
+// Board states before each change (a stroke, an erase, a kept suggestion, Clear), so Undo takes
+// back a kept suggestion or a whole eraser pass at once.
+let undoStack = [], redoStack = [];
+let pauseTimer = null;
+// edits as of the last send, so a pause with nothing changed doesn't send again.
+let sentEdits = 0;
+
+const snapshot = () => ({ strokes: [...strokes], fromUser: [...fromUser], colors: [...colors] });
+function restore(state) {
+  ({ strokes, fromUser, colors } = state);
+}
+function pushUndo() {
+  undoStack.push(snapshot());
+  redoStack = [];
+}
 
 function fit(canvas) {
   const ratio = window.devicePixelRatio || 1;
@@ -76,24 +139,76 @@ function bounds(list) {
   return { left: Math.min(...xs), top: Math.min(...ys), right: Math.max(...xs), bottom: Math.max(...ys) };
 }
 
-// Scaled to the box's height only: Claude judges the line height from the writing well, but
-// cannot know how wide the student's ink comes out, and fitting the width shrank the symbols.
-// It starts at the box's left edge, so a right-hand side begins where Claude put it.
-function drawSuggestion(ctx, { strokes: list, box }) {
-  const ink = bounds(list);
-  const scale = (box.bottom - box.top) / (ink.bottom - ink.top || 1);
-  drawStrokes(ctx, list, ([x, y]) => [box.left + (x - ink.left) * scale, box.top + (y - ink.top) * scale]);
-}
-
 function redraw() {
-  const ctx = fit(board);
+  ctx = fit(board);
   const style = getComputedStyle(document.body);
-  ctx.strokeStyle = style.color;
-  drawStrokes(ctx, strokes);
+  keepButton.disabled = !suggestion;
+  if (showLines.checked) {
+    ctx.save();
+    ctx.strokeStyle = style.getPropertyValue("--line-box");
+    ctx.lineWidth = 1;
+    ctx.setLineDash([4, 4]);
+    for (const { box } of lines) ctx.strokeRect(box.left - 4, box.top - 4, box.right - box.left + 8, box.bottom - box.top + 8);
+    ctx.restore();
+  }
   if (suggestion) {
     ctx.strokeStyle = style.getPropertyValue("--suggestion");
-    drawSuggestion(ctx, suggestion);
+    drawStrokes(ctx, suggestion.strokes);
   }
+  strokes.forEach((stroke, i) => {
+    ctx.strokeStyle = colors[i];
+    drawStrokes(ctx, [stroke]);
+  });
+  document.getElementById("undo").disabled = !suggestion && !undoStack.length;
+  document.getElementById("redo").disabled = !redoStack.length;
+}
+
+function selectTool(name) {
+  tool = name;
+  document.getElementById("pen").setAttribute("aria-pressed", name === "pen");
+  document.getElementById("eraser").setAttribute("aria-pressed", name === "eraser");
+}
+document.getElementById("pen").onclick = () => selectTool("pen");
+document.getElementById("eraser").onclick = () => selectTool("eraser");
+
+const swatches = document.getElementById("swatches");
+swatches.style.display = "contents";
+for (const color of COLORS) {
+  const button = document.createElement("button");
+  button.className = "swatch";
+  button.style.setProperty("--c", color);
+  button.setAttribute("aria-label", `colour ${color}`);
+  button.setAttribute("aria-pressed", color === penColor);
+  button.innerHTML = "<span></span>";
+  button.onclick = () => {
+    penColor = color;
+    for (const b of swatches.children) b.setAttribute("aria-pressed", b === button);
+    selectTool("pen");
+  };
+  swatches.appendChild(button);
+}
+
+function segmentDistance([px, py], [ax, ay], [bx, by]) {
+  const dx = bx - ax, dy = by - ay;
+  const t = dx || dy ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy))) : 0;
+  return Math.hypot(px - ax - t * dx, py - ay - t * dy);
+}
+
+function touches(stroke, p) {
+  if (stroke.length === 1) return Math.hypot(p[0] - stroke[0][0], p[1] - stroke[0][1]) <= ERASE_PX;
+  for (let i = 1; i < stroke.length; i++) if (segmentDistance(p, stroke[i - 1], stroke[i]) <= ERASE_PX) return true;
+  return false;
+}
+
+// Returns whether anything was erased.
+function eraseAt(p) {
+  const keep = strokes.map(stroke => !touches(stroke, p));
+  if (keep.every(Boolean)) return false;
+  edits++;
+  strokes = strokes.filter((_, i) => keep[i]);
+  fromUser = fromUser.filter((_, i) => keep[i]);
+  colors = colors.filter((_, i) => keep[i]);
+  return true;
 }
 
 function point(e) {
@@ -101,30 +216,184 @@ function point(e) {
   return [e.clientX - r.left, e.clientY - r.top];
 }
 
-board.addEventListener("pointerdown", e => {
-  board.setPointerCapture(e.pointerId);
-  // Writing on dismisses the suggestion, as typing past an autocomplete does.
+// Once a pen has touched the board, fingers are ignored so a resting palm doesn't draw.
+// Before that, fingers draw, so the page still works on a phone.
+let penSeen = false;
+let currentPointer = null;
+let ctx = null;
+// {erased}: an eraser pass in progress, and whether it has erased anything yet.
+let erasing = null;
+
+// A stroke that stays this small and short is a tap; a tap on or near the suggestion keeps it.
+const TAP_PX = 8, TAP_MS = 250, TAP_MARGIN_PX = 30;
+let strokeStart = 0;
+
+function extent(stroke) {
+  const b = bounds([stroke]);
+  return Math.max(b.right - b.left, b.bottom - b.top);
+}
+
+function nearSuggestion([x, y]) {
+  const b = bounds(suggestion.strokes);
+  return x >= b.left - TAP_MARGIN_PX && x <= b.right + TAP_MARGIN_PX &&
+         y >= b.top - TAP_MARGIN_PX && y <= b.bottom + TAP_MARGIN_PX;
+}
+
+// Writing on dismisses the suggestion, as typing past an autocomplete does.
+function dismissSuggestion() {
   suggestion = null;
+  redraw();
+}
+
+function draws(e) {
+  if (e.pointerType === "pen") penSeen = true;
+  return !(penSeen && e.pointerType === "touch");
+}
+
+// Safari otherwise holds back a quick second Pencil stroke while it decides whether the
+// touch is a gesture (Scribble, scrolling, the magnifier).
+for (const type of ["touchstart", "touchmove", "touchend"])
+  board.addEventListener(type, e => e.preventDefault(), { passive: false });
+
+// A stylus's eraser end (where it has one) erases whatever tool is selected.
+const erases = e => tool === "eraser" || (e.pointerType === "pen" && (e.buttons & 32));
+
+board.addEventListener("pointerdown", e => {
+  if (!draws(e) || current || erasing) return;
+  board.setPointerCapture(e.pointerId);
+  currentPointer = e.pointerId;
+  clearTimeout(pauseTimer);
+  if (erases(e)) {
+    undoStack.push(snapshot());
+    erasing = { erased: false };
+    if (suggestion) suggestion = null;
+    erasing.erased = eraseAt(point(e));
+    redraw();
+    return;
+  }
   current = [point(e)];
+  strokeStart = performance.now();
+  edits++;
+  pushUndo();
   strokes.push(current);
-  redraw();
+  fromUser.push(true);
+  colors.push(penColor);
+  // The suggestion stays until the stroke turns out not to be a tap.
+  ctx.strokeStyle = penColor;
+  drawStrokes(ctx, [current]);
 });
+// Only the new segment is drawn: redrawing the whole board on every move lagged on the iPad.
 board.addEventListener("pointermove", e => {
-  if (!current) return;
-  const events = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
+  if (erasing && e.pointerId === currentPointer) {
+    const events = e.getCoalescedEvents?.().length ? e.getCoalescedEvents() : [e];
+    let changed = false;
+    for (const ev of events) changed = eraseAt(point(ev)) || changed;
+    if (changed) {
+      erasing.erased = true;
+      redraw();
+    }
+    return;
+  }
+  if (!current || e.pointerId !== currentPointer) return;
+  const events = e.getCoalescedEvents?.().length ? e.getCoalescedEvents() : [e];
+  const from = current.length - 1;
   for (const ev of events) current.push(point(ev));
-  redraw();
+  if (suggestion && extent(current) > TAP_PX) dismissSuggestion();
+  else {
+    ctx.strokeStyle = penColor;
+    drawStrokes(ctx, [current.slice(from)]);
+  }
 });
-const end = () => { current = null; };
+const end = e => {
+  if (erasing && e.pointerId === currentPointer) {
+    const { erased } = erasing;
+    erasing = null;
+    currentPointer = null;
+    if (erased) {
+      redoStack = [];
+      if (autosend.checked) pauseTimer = setTimeout(sendIfNew, PAUSE_MS);
+    } else undoStack.pop();
+    redraw();
+    return;
+  }
+  if (!current || e.pointerId !== currentPointer) return;
+  const stroke = current;
+  current = null;
+  currentPointer = null;
+  clearTimeout(pauseTimer);
+  if (suggestion) {
+    if (performance.now() - strokeStart < TAP_MS && nearSuggestion(stroke[0])) {
+      // The tap is a gesture, not ink.
+      restore(undoStack.pop());
+      keepSuggestion();
+      return;
+    }
+    // A dot or a slow press elsewhere is writing.
+    dismissSuggestion();
+  }
+  if (autosend.checked) pauseTimer = setTimeout(sendIfNew, PAUSE_MS);
+};
 board.addEventListener("pointerup", end);
 board.addEventListener("pointercancel", end);
 
+function sendIfNew() {
+  if (edits !== sentEdits && !sendButton.disabled && !current && !erasing) send();
+}
+
+// The suggestion goes first, since it is the last thing drawn on the board.
+document.getElementById("undo").onclick = () => {
+  clearTimeout(pauseTimer);
+  edits++;
+  if (suggestion) {
+    suggestion = null;
+    document.getElementById("reply").textContent = "";
+  } else if (undoStack.length) {
+    redoStack.push(snapshot());
+    restore(undoStack.pop());
+  }
+  redraw();
+};
+
+document.getElementById("redo").onclick = () => {
+  if (!redoStack.length) return;
+  clearTimeout(pauseTimer);
+  edits++;
+  suggestion = null;
+  undoStack.push(snapshot());
+  restore(redoStack.pop());
+  redraw();
+};
+
+// The kept suggestion becomes ordinary ink, so the next send reads it along with the rest.
+keepButton.onclick = () => keepSuggestion();
+
+function keepSuggestion() {
+  if (!suggestion) return;
+  clearTimeout(pauseTimer);
+  edits++;
+  pushUndo();
+  const kept = suggestion.strokes;
+  strokes.push(...kept);
+  fromUser.push(...kept.map(() => false));
+  colors.push(...kept.map(() => penColor));
+  suggestion = null;
+  document.getElementById("reply").textContent = "";
+  redraw();
+}
+
 document.getElementById("clear").onclick = () => {
+  clearTimeout(pauseTimer);
+  edits++;
+  if (strokes.length) pushUndo();
   strokes = [];
+  fromUser = [];
+  colors = [];
+  lines = [];
   suggestion = null;
   redraw();
   document.getElementById("read").textContent = "";
   document.getElementById("reply").textContent = "";
+  document.getElementById("chunks").textContent = "";
   setStatus("");
 };
 
@@ -140,38 +409,63 @@ async function post(path, body) {
   return data;
 }
 
-document.getElementById("send").onclick = async () => {
+const sendButton = document.getElementById("send");
+sendButton.onclick = () => send();
+
+async function send() {
   if (!strokes.length) return;
-  const button = document.getElementById("send");
-  button.disabled = true;
+  clearTimeout(pauseTimer);
+  sentEdits = edits;
+  const version = edits;
+  const stale = () => edits !== version;
+  sendButton.disabled = true;
   suggestion = null;
   redraw();
   try {
     setStatus("reading…");
-    const { latex } = await post("/api/read", { strokes });
-    document.getElementById("read").textContent = latex;
+    const read = await post("/api/read", { strokes });
+    if (stale()) return;
+    lines = read.lines;
+    redraw();
+    document.getElementById("read").textContent = lines.map(l => l.latex).join("\n");
     setStatus("asking Claude…");
-    const request = { latex, box: bounds(strokes), board: { width: board.clientWidth, height: board.clientHeight } };
+    const boardLines = lines.map(({ latex, box }) => ({ latex, box }));
+    const request = { lines: boardLines, current: read.current, board_width: board.clientWidth };
     if (!autocomplete.checked) request.instruction = instruction.value;
     const reply = await post("/api/claude", request);
-    document.getElementById("reply").textContent = reply.latex;
+    if (stale()) return;
+    document.getElementById("reply").textContent =
+      reply.latex && `${reply.latex}   (${reply.place} line ${reply.line + 1})`;
     if (!reply.latex) {
       setStatus("no suggestion");
       return;
     }
     setStatus("writing…");
-    const written = await post("/api/write", { latex: reply.latex });
-    suggestion = { strokes: written.strokes, box: reply.box };
+    const styleStrokes = document.getElementById("mystyle").checked ? strokes.filter((_, i) => fromUser[i]) : [];
+    const written = await post("/api/write", { latex: reply.latex, style_strokes: styleStrokes, lines: boardLines,
+                                                place: reply.place, line: reply.line,
+                                                board_width: board.clientWidth });
+    if (stale()) return;
+    document.getElementById("chunks").textContent =
+      written.chunks.join("  |  ") + (written.styled ? "   (in your style)" : "");
+    suggestion = { strokes: written.strokes };
     redraw();
     setStatus("");
   } catch (err) {
     setStatus(err.message, true);
   } finally {
-    button.disabled = false;
+    sendButton.disabled = false;
+    // The pause after the newer writing may have come while this request held the button.
+    if (stale()) {
+      setStatus("");
+      if (autosend.checked) pauseTimer = setTimeout(sendIfNew, PAUSE_MS);
+    }
   }
-};
+}
 
-window.addEventListener("resize", redraw);
+// Whatever changes the board's size (a resize, the controls wrapping), its pixel buffer must follow,
+// or the pen draws away from where it touches.
+new ResizeObserver(redraw).observe(board);
 redraw();
 </script>
 </body>
