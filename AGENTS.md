@@ -74,7 +74,7 @@ risks. Most importantly, evaluation must still use real handwriting.
 
 Early scaffold — Python 3.13, managed with `uv`. All dependencies are
 optional extras: `render` (Hershey-Fonts, Pillow), `model` and `demo`
-(anthropic).
+(anthropic, FastAPI, uvicorn, websockets).
 
 - [pyproject.toml](pyproject.toml) — project metadata
 - [main.py](main.py) — placeholder entry point
@@ -311,8 +311,12 @@ optional extras: `render` (Hershey-Fonts, Pillow), `model` and `demo`
     directory's `checkpoint.pt` and `metrics.jsonl` in a W&B model artifact
     (`student-<run name>`, aliased `step-<step>`), so cluster checkpoints can
     be pulled onto the workstation (`push`/`pull`).
-- [demo_server.py](scripts/demo_server.py) — stylus demo (stdlib HTTP
-  server + [demo/index.html](scripts/demo/index.html)): the board is cut
+- [demo_server.py](scripts/demo_server.py) — stylus demo (FastAPI server +
+  [demo/index.html](scripts/demo/index.html), over one WebSocket: the server
+  holds the board and re-reads only the lines that changed as they are
+  written, so a pause only waits on Claude and the writer; a pen-down cancels
+  the suggestion in progress, Claude's request included, and the status line
+  shows each stage's time): the board is cut
   into lines of handwriting and the recognizer reads each line, Claude
   replies in LaTeX limited to the student's vocabulary (following a typed
   instruction, or, with Autocomplete on, suggesting what comes next after a

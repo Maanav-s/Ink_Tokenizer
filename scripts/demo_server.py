@@ -2,16 +2,27 @@
 Claude answers with LaTeX, and the student writes the answer as ink in the
 user's style.
 
-Serves scripts/demo/index.html and three JSON endpoints the page calls in turn:
+Serves scripts/demo/index.html and a WebSocket at /ws that the page keeps open. The server
+holds the board, so the page sends changes rather than the whole board, and the board is read
+as it is written: by the time the writer pauses, only the suggestion is left to do. JSON
+messages:
 
-  POST /api/read   {"strokes": [[[x, y], ...], ...]}
-                   -> {"lines": [{"latex", "box", "strokes": [stroke indices]}], "current": k}
-  POST /api/claude {"lines": [{"latex", "box"}], "current": k, "instruction": ..., "board_width": w}
-                   -> {"latex": ..., "place": ..., "line": k}
-                   (without "instruction", Claude suggests what comes next: the rest of line k,
-                   the one written last, or the next line, and "latex" may be empty)
-  POST /api/write  {"latex", "style_strokes", "lines", "place", "line", "board_width"}
-                   -> {"strokes": [...], "chunks": [...], "styled": bool}
+  page -> server
+    {"type": "add", "strokes": [[[x, y], ...], ...], "user": [bool]}   strokes appended to the board
+    {"type": "set", "strokes": [...], "user": [bool]}                   the whole board (erase, undo, ...)
+    {"type": "suggest", "id", "board_width", "style": bool, "instruction": str | null}
+    {"type": "cancel"}                                                  the pen is down again
+  server -> page
+    {"type": "lines", "lines": [{"latex", "box", "strokes": [stroke indices]}], "current": k, "read_ms"}
+    {"type": "reply", "id", "latex", "place", "line", "llm_ms"}
+    {"type": "ink", "id", "strokes": [...], "chunks": [...], "styled": bool, "write_ms"}
+    {"type": "error", "message", "id"?}
+    {"type": "done", "id"}                                              the last message for a suggest
+
+"user" marks the writer's own strokes (not kept suggestions), which "style" writes the reply
+in. Without "instruction", Claude suggests what comes next: the rest of line k, the one written
+last, or the next line, and "latex" may be empty. A board change or "cancel" cancels the
+suggestion in progress, Claude's request included, and it ends with "done" and nothing else.
 
 The board is cut into lines of handwriting (demo_heuristics.split_lines), each
 read on its own, since the recognizer was trained on single lines; Claude sees
@@ -32,7 +43,7 @@ where its reply goes as a relation to one line (demo_heuristics.PLACES:
 continue it, below, above, right or left of it), and the written ink comes
 back placed there at the user's size (demo_heuristics.place_reply).
 
-/api/claude needs the `demo` extra and ANTHROPIC_API_KEY, from the shell or
+The server needs the `demo` extra and ANTHROPIC_API_KEY, from the shell or
 from a .env at the repository root (see .env.example). Claude is told the student's vocabulary, and a
 reply that uses other tokens is refused rather than written.
 
@@ -41,13 +52,18 @@ Usage: python scripts/demo_server.py --student models/student/<style run>/checkp
            [--model claude-opus-5-5] [--chunk-tokens 8] [--steps N] [--style-guidance 1.0]
 """
 import argparse
+import asyncio
 import json
 import os
 import re
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import threading
+import time
 
 import numpy as np
 import torch
+import uvicorn
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse
 
 from demo_heuristics import (PLACES, SPACING, chunk_tokens, drop_unmatched_braces, layout_chunks, line_box,
                              place_reply, room, split_lines, split_reply, to_latex, visible_braces)
@@ -138,6 +154,8 @@ class Demo:
     def __init__(self, args):
         self.device = args.device
         self.model = args.model
+        # Reads and writes run on worker threads, from every open page; the models take one at a time.
+        self.gpu = threading.Lock()
         self.chunk_tokens = args.chunk_tokens
         self.style_guidance = args.style_guidance
         self.steps = args.steps
@@ -180,18 +198,27 @@ class Demo:
             ids = self.recognizer.read(ink, ink_len)[0]
         return to_latex(visible_braces([self.rec_charset[t - 2] for t in ids]))
 
-    def read(self, strokes):
-        """Each line of the board, top to bottom, and which line holds the last stroke."""
-        strokes = as_arrays(strokes)
+    def locked(self, fn, *args):
+        with self.gpu:
+            return fn(*args)
+
+    def read(self, strokes, cache):
+        """Each line of the board, top to bottom, and which line holds the last stroke. cache maps
+        a line's ink to its reading; only lines not in it are read, and it is left holding the
+        board's lines only."""
         if not strokes:
             raise ValueError("no ink to read")
         lines = split_lines(strokes)
-        out = [{"latex": self.read_line([strokes[i] for i in line]), "box": line_box(strokes, line),
-                "strokes": line} for line in lines]
+        keys = [tuple(strokes[i].tobytes() for i in line) for line in lines]
+        latex = [cache[key] if key in cache else self.read_line([strokes[i] for i in line])
+                 for key, line in zip(keys, lines)]
+        cache.clear()
+        cache.update(zip(keys, latex))
+        out = [{"latex": text, "box": line_box(strokes, line), "strokes": line} for text, line in zip(latex, lines)]
         current = next(k for k, line in enumerate(lines) if len(strokes) - 1 in line)
         return {"lines": out, "current": current}
 
-    def ask_claude(self, lines, current, instruction, board_width):
+    async def ask_claude(self, lines, current, instruction, board_width):
         """The reply's LaTeX (lines separated by newlines), and where Claude puts it: a place
         (PLACES) relative to a line (0-based). With no instruction, Claude suggests what comes
         next, and may reply with nothing."""
@@ -200,7 +227,8 @@ class Demo:
         if instruction is None and not any(line["latex"].strip() for line in lines):
             return {"latex": "", "place": "below", "line": current}
         if self.client is None:
-            self.client = anthropic.Anthropic()
+            # Async, so that cancelling a suggestion closes its request.
+            self.client = anthropic.AsyncAnthropic()
         prompt = AUTOCOMPLETE if instruction is None else INSTRUCTION
         vocabulary = [t for t in self.student_token if t not in HIDDEN_TOKENS and not t.isspace()]
         system = prompt.format(max_text=MAX_TEXT, vocabulary="\n".join(vocabulary))
@@ -216,7 +244,7 @@ class Demo:
         # Haiku has no server-side refusal fallback.
         fallback = {} if self.model.startswith("claude-haiku") else {
             "betas": ["server-side-fallback-2026-07-01"], "fallbacks": "default"}
-        response = self.client.beta.messages.create(
+        response = await self.client.beta.messages.create(
             model=self.model,
             max_tokens=16000,
             **fallback,
@@ -315,40 +343,114 @@ class Demo:
                 "styled": z is not None}
 
 
-def handler(demo):
-    class Handler(BaseHTTPRequestHandler):
-        def send(self, status, body, content_type="application/json"):
-            data = body if isinstance(body, bytes) else json.dumps(body).encode()
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
+def ms(start):
+    return round((time.perf_counter() - start) * 1000)
 
-        def do_GET(self):
-            if self.path in ("/", "/index.html"):
-                with open(PAGE, "rb") as f:
-                    self.send(200, f.read(), "text/html; charset=utf-8")
-            else:
-                self.send(404, {"error": "not found"})
 
-        def do_POST(self):
-            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            try:
-                if self.path == "/api/read":
-                    self.send(200, demo.read(request["strokes"]))
-                elif self.path == "/api/claude":
-                    self.send(200, demo.ask_claude(request["lines"], request["current"], request.get("instruction"),
-                                                   request["board_width"]))
-                elif self.path == "/api/write":
-                    self.send(200, demo.write(request["latex"], request.get("style_strokes", []), request["lines"],
-                                              request["place"], request["line"], request["board_width"]))
-                else:
-                    self.send(404, {"error": "not found"})
-            except Exception as e:
-                self.send(400, {"error": f"{type(e).__name__}: {e}"})
+class Session:
+    """One open page: its board, the readings of the board's lines, and the suggestion in progress."""
 
-    return Handler
+    def __init__(self, demo, ws):
+        self.demo = demo
+        self.ws = ws
+        self.strokes = []
+        self.user = []
+        self.cache = {}
+        self.lines = None
+        self.current = None
+        self.task = None
+        self.closed = False
+        # The receive loop and the suggestion task both send.
+        self.sending = asyncio.Lock()
+
+    async def send(self, message):
+        if self.closed:
+            return
+        async with self.sending:
+            await self.ws.send_text(json.dumps(message))
+
+    def cancel(self):
+        if self.task is not None and not self.task.done():
+            self.task.cancel()
+
+    async def handle(self, message):
+        kind = message["type"]
+        if kind in ("add", "set", "cancel"):
+            self.cancel()
+        if kind == "add":
+            self.strokes = self.strokes + as_arrays(message["strokes"])
+            self.user = self.user + message["user"]
+        elif kind == "set":
+            self.strokes = as_arrays(message["strokes"])
+            self.user = list(message["user"])
+        if kind in ("add", "set"):
+            await self.read()
+        elif kind == "suggest":
+            self.cancel()
+            self.task = asyncio.create_task(self.suggest(message))
+
+    async def read(self):
+        self.lines = None
+        if not self.strokes:
+            self.current = None
+            await self.send({"type": "lines", "lines": [], "current": None, "read_ms": 0})
+            return
+        start = time.perf_counter()
+        try:
+            result = await asyncio.to_thread(self.demo.locked, self.demo.read, self.strokes, self.cache)
+        except Exception as e:
+            await self.send({"type": "error", "message": f"{type(e).__name__}: {e}"})
+            return
+        self.lines, self.current = result["lines"], result["current"]
+        await self.send({"type": "lines", **result, "read_ms": ms(start)})
+
+    async def suggest(self, message):
+        request_id = message["id"]
+        # The board can change while this runs (which cancels it), so it works from a copy.
+        lines, current = self.lines, self.current
+        style = [s for s, user in zip(self.strokes, self.user) if user] if message.get("style") else []
+        try:
+            if lines is None:
+                raise ValueError("the board has not been read")
+            board_lines = [{"latex": line["latex"], "box": line["box"]} for line in lines]
+            start = time.perf_counter()
+            reply = await self.demo.ask_claude(board_lines, current, message.get("instruction"),
+                                               message["board_width"])
+            await self.send({"type": "reply", "id": request_id, **reply, "llm_ms": ms(start)})
+            if reply["latex"]:
+                start = time.perf_counter()
+                written = await asyncio.to_thread(self.demo.locked, self.demo.write, reply["latex"], style,
+                                                  board_lines, reply["place"], reply["line"],
+                                                  message["board_width"])
+                await self.send({"type": "ink", "id": request_id, **written, "write_ms": ms(start)})
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            await self.send({"type": "error", "id": request_id, "message": f"{type(e).__name__}: {e}"})
+        finally:
+            await self.send({"type": "done", "id": request_id})
+
+
+def make_app(demo):
+    app = FastAPI()
+
+    @app.get("/", response_class=HTMLResponse)
+    def page():
+        with open(PAGE, encoding="utf-8") as f:
+            return f.read()
+
+    @app.websocket("/ws")
+    async def board(ws: WebSocket):
+        await ws.accept()
+        session = Session(demo, ws)
+        try:
+            while True:
+                await session.handle(await ws.receive_json())
+        except WebSocketDisconnect:
+            session.closed = True
+            session.cancel()
+
+    return app
 
 
 if __name__ == "__main__":
@@ -358,7 +460,7 @@ if __name__ == "__main__":
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    ap.add_argument("--model", default="claude-opus-5-5", help="Claude model for /api/claude")
+    ap.add_argument("--model", default="claude-opus-5-5", help="Claude model for suggestions")
     ap.add_argument("--chunk-tokens", type=int, default=8,
                     help="most tokens (characters, for words) the student writes at once")
     ap.add_argument("--steps", type=int, help="Euler steps the student samples with (default: the checkpoint's)")
@@ -368,4 +470,4 @@ if __name__ == "__main__":
     load_env(ENV_FILE)
     demo = Demo(args)
     print(f"serving on http://{args.host}:{args.port}", flush=True)
-    HTTPServer((args.host, args.port), handler(demo)).serve_forever()
+    uvicorn.run(make_app(demo), host=args.host, port=args.port, log_level="warning")

@@ -20,6 +20,10 @@ model = [
 ]
 demo = [
     "anthropic",
+    "fastapi",
+    "uvicorn",
+    # uvicorn's WebSocket support.
+    "websockets",
 ]
 
 # PyPI only has source tarballs for these, which compile CUDA kernels at install

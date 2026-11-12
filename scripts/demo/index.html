@@ -263,6 +263,8 @@ board.addEventListener("pointerdown", e => {
   board.setPointerCapture(e.pointerId);
   currentPointer = e.pointerId;
   clearTimeout(pauseTimer);
+  // Whatever the pen does next makes the suggestion in progress stale; stop paying for it.
+  if (pending) transmit({ type: "cancel" });
   if (erases(e)) {
     undoStack.push(snapshot());
     erasing = { erased: false };
@@ -311,6 +313,7 @@ const end = e => {
     currentPointer = null;
     if (erased) {
       redoStack = [];
+      syncBoard();
       if (autosend.checked) pauseTimer = setTimeout(sendIfNew, PAUSE_MS);
     } else undoStack.pop();
     redraw();
@@ -331,6 +334,7 @@ const end = e => {
     // A dot or a slow press elsewhere is writing.
     dismissSuggestion();
   }
+  syncBoard();
   if (autosend.checked) pauseTimer = setTimeout(sendIfNew, PAUSE_MS);
 };
 board.addEventListener("pointerup", end);
@@ -351,6 +355,7 @@ document.getElementById("undo").onclick = () => {
     redoStack.push(snapshot());
     restore(undoStack.pop());
   }
+  syncBoard();
   redraw();
 };
 
@@ -361,6 +366,7 @@ document.getElementById("redo").onclick = () => {
   suggestion = null;
   undoStack.push(snapshot());
   restore(redoStack.pop());
+  syncBoard();
   redraw();
 };
 
@@ -378,6 +384,7 @@ function keepSuggestion() {
   colors.push(...kept.map(() => penColor));
   suggestion = null;
   document.getElementById("reply").textContent = "";
+  syncBoard();
   redraw();
 }
 
@@ -390,6 +397,7 @@ document.getElementById("clear").onclick = () => {
   colors = [];
   lines = [];
   suggestion = null;
+  syncBoard();
   redraw();
   document.getElementById("read").textContent = "";
   document.getElementById("reply").textContent = "";
@@ -402,71 +410,106 @@ function setStatus(text, error = false) {
   status.className = error ? "error" : "";
 }
 
-async function post(path, body) {
-  const response = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error);
-  return data;
+// The server keeps the board and reads it as it changes (see demo_server.py for the messages).
+let socket = null;
+// The strokes the server has. Strokes are compared by identity, so a new stroke sends only itself.
+let synced = [];
+// The suggestion in progress: {id, started}. Its id is edits when it was asked for.
+let pending = null;
+let readMs = 0;
+
+function transmit(message) {
+  if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
+}
+
+function syncBoard() {
+  // A stroke in progress is sent when it ends.
+  if (current || erasing || socket?.readyState !== WebSocket.OPEN) return;
+  const appended = synced.length <= strokes.length && synced.every((s, i) => s === strokes[i]);
+  if (appended && synced.length === strokes.length) return;
+  const from = appended ? synced.length : 0;
+  transmit({ type: appended ? "add" : "set", strokes: strokes.slice(from), user: fromUser.slice(from) });
+  synced = [...strokes];
+}
+
+function connect() {
+  socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
+  socket.onopen = () => {
+    // A new connection is a new board on the server.
+    synced = [];
+    syncBoard();
+    setStatus("");
+  };
+  socket.onmessage = e => receive(JSON.parse(e.data));
+  socket.onclose = () => {
+    if (pending) finish(pending.id);
+    setStatus("lost the server, reconnecting…", true);
+    setTimeout(connect, 1000);
+  };
+}
+
+function receive(message) {
+  if (message.type === "lines") {
+    lines = message.lines;
+    readMs = message.read_ms;
+    document.getElementById("read").textContent = lines.map(l => l.latex).join("\n");
+    redraw();
+    return;
+  }
+  const fresh = pending && message.id === pending.id && edits === message.id;
+  if (message.type === "reply" && fresh) {
+    pending.llmMs = message.llm_ms;
+    document.getElementById("reply").textContent =
+      message.latex && `${message.latex}   (${message.place} line ${message.line + 1})`;
+    setStatus(message.latex ? "writing…" : `no suggestion · Claude ${message.llm_ms} ms`);
+  } else if (message.type === "ink" && fresh) {
+    document.getElementById("chunks").textContent =
+      message.chunks.join("  |  ") + (message.styled ? "   (in your style)" : "");
+    suggestion = { strokes: message.strokes };
+    redraw();
+    setStatus(`read ${readMs} ms (while writing) · Claude ${pending.llmMs} ms · write ${message.write_ms} ms · ` +
+              `${Math.round(performance.now() - pending.started)} ms from send to ink`);
+  } else if (message.type === "error" && (message.id === undefined || fresh)) {
+    setStatus(message.message, true);
+  } else if (message.type === "done") {
+    finish(message.id);
+  }
+}
+
+function finish(id) {
+  if (!pending || pending.id !== id) return;
+  pending = null;
+  sendButton.disabled = false;
+  // The pause after the newer writing may have come while this request held the button.
+  if (edits !== id) {
+    setStatus("");
+    if (autosend.checked) pauseTimer = setTimeout(sendIfNew, PAUSE_MS);
+  }
 }
 
 const sendButton = document.getElementById("send");
 sendButton.onclick = () => send();
 
-async function send() {
-  if (!strokes.length) return;
+function send() {
+  if (!strokes.length || socket?.readyState !== WebSocket.OPEN) return;
   clearTimeout(pauseTimer);
+  syncBoard();
   sentEdits = edits;
-  const version = edits;
-  const stale = () => edits !== version;
+  pending = { id: edits, started: performance.now() };
   sendButton.disabled = true;
   suggestion = null;
   redraw();
-  try {
-    setStatus("reading…");
-    const read = await post("/api/read", { strokes });
-    if (stale()) return;
-    lines = read.lines;
-    redraw();
-    document.getElementById("read").textContent = lines.map(l => l.latex).join("\n");
-    setStatus("asking Claude…");
-    const boardLines = lines.map(({ latex, box }) => ({ latex, box }));
-    const request = { lines: boardLines, current: read.current, board_width: board.clientWidth };
-    if (!autocomplete.checked) request.instruction = instruction.value;
-    const reply = await post("/api/claude", request);
-    if (stale()) return;
-    document.getElementById("reply").textContent =
-      reply.latex && `${reply.latex}   (${reply.place} line ${reply.line + 1})`;
-    if (!reply.latex) {
-      setStatus("no suggestion");
-      return;
-    }
-    setStatus("writing…");
-    const styleStrokes = document.getElementById("mystyle").checked ? strokes.filter((_, i) => fromUser[i]) : [];
-    const written = await post("/api/write", { latex: reply.latex, style_strokes: styleStrokes, lines: boardLines,
-                                                place: reply.place, line: reply.line,
-                                                board_width: board.clientWidth });
-    if (stale()) return;
-    document.getElementById("chunks").textContent =
-      written.chunks.join("  |  ") + (written.styled ? "   (in your style)" : "");
-    suggestion = { strokes: written.strokes };
-    redraw();
-    setStatus("");
-  } catch (err) {
-    setStatus(err.message, true);
-  } finally {
-    sendButton.disabled = false;
-    // The pause after the newer writing may have come while this request held the button.
-    if (stale()) {
-      setStatus("");
-      if (autosend.checked) pauseTimer = setTimeout(sendIfNew, PAUSE_MS);
-    }
-  }
+  setStatus("asking Claude…");
+  transmit({ type: "suggest", id: edits, board_width: board.clientWidth,
+             style: document.getElementById("mystyle").checked,
+             instruction: autocomplete.checked ? null : instruction.value });
 }
 
 // Whatever changes the board's size (a resize, the controls wrapping), its pixel buffer must follow,
 // or the pen draws away from where it touches.
 new ResizeObserver(redraw).observe(board);
 redraw();
+connect();
 </script>
 </body>
 </html>
