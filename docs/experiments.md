@@ -25,6 +25,8 @@ Status values: `planned`, `running`, `done`, `dropped`.
 | Ink-to-LaTeX recognizer, to judge generated ink | `5aa8364`, `5999c13`, `1025563`, [recognizer_model.py](../scripts/recognizer_model.py) | done (`transformer_v1`) | val token acc 0.97 (teacher-forced); most misreads are plausible readings of unclear handwriting, see below |
 | Flow student trained on inks resampled to other point counts | `2789a1b`, [train_flow.py](../scripts/train_flow.py) | done (`font_flow_stretch`) | sample grids clearly better by eye; length sweep not yet run, see below |
 | Flow student writing B-spline control points instead of points | `ad6a417`, [spline_flow_model.py](../scripts/spline_flow_model.py), [spline_corpus.py](../scripts/spline_corpus.py) | done | worked very well; splines are now the default ink representation, see below |
+| Recognizer on the pooled handwriting (MathWriting, IAMonDo, DeepWriting, BRUSH) | `6a27359`, [pool_corpus.py](../scripts/pool_corpus.py) | done (`pooled_v1`) | the demo's recognizer; numbers below |
+| Style-conditioned spline flow student | `4d4c6d2`, `ee31ec2`, `e64e02a`, `16f6736`, [style_flow_model.py](../scripts/style_flow_model.py) | done (`style_flow_head_kl8_tmean05`) | the demo's writer; z tells writers apart but the flow barely uses it, see below |
 
 ### Ink-to-LaTeX recognizer
 
@@ -162,7 +164,142 @@ The run covered 171 epochs, and val ends well above train (flow 0.376 vs
 would add data and token alignment. Still to measure: the recognizer's token
 error and exact rates against the point student.
 
+### Pooled recognizer, and what breaks it
+
+Status: `done` (`models/recognizer/pooled_v1`, 100k steps)
+
+Greedy reads of 512 held-out lines per source at the last step, next to
+`all_sources_v1` (font and teacher text instead of the handwriting corpora):
+
+| Validation source | `pooled_v1` token error / exact | `all_sources_v1` token error / exact |
+|---|---|---|
+| MathWriting | 0.057 / 0.695 | 0.050 / 0.721 |
+| IAMonDo | 0.080 / 0.570 | not measured |
+| DeepWriting | 0.023 / 0.641 | not measured |
+| BRUSH | 0.014 / 0.861 | not measured |
+
+Token error rates on 11 short formulas with their ink altered (a small check on
+synthetic ink, for comparing the two, not a benchmark):
+
+| Ink | `pooled_v1` | `all_sources_v1` |
+|---|---|---|
+| unchanged | 0% | 3% |
+| very shaky | 2% | 8% |
+| one point in six kept | 2% | 11% |
+| every stroke drawn backwards | 17% | 34% |
+| stroke order shuffled | 40% | 47% |
+
+So the order points arrive in matters far more than how neat they are.
+`augment` in [train_recognizer.py](../scripts/train_recognizer.py) never
+changes that order. This is also how a browser bug made the demo read nonsense:
+iPads deliver each batch of pen samples twice
+([WebKit 316105](https://bugs.webkit.org/show_bug.cgi?id=316105)), so strokes
+doubled back over themselves while looking normal. The page now takes each
+sample once. When real ink is misread, look at the raw strokes before blaming
+the model (AGENTS.md, "Send ink").
+
+### Style-conditioned writer
+
+Status: `done` (`models/student/style_flow_head_kl8_tmean05`, W&B
+`splineDecoder`)
+
+A style latent z from a writer's other lines conditions the spline flow student
+([style_flow_model.py](../scripts/style_flow_model.py)). This run continues
+`pooled_spline_flow` for 18k steps on the pooled spline corpus with
+`--kl-target 8 --t-mean 0.5 --projection-dim 64 --refs 4 --accumulate 2`, about
+3.7 h. Validation is on writers unseen in training:
+
+| Step | val_flow | val_style_gain | val_id_acc (chance 0.10) | val_kl |
+|---|---|---|---|---|
+| 1,000 | 0.394 | 0.0000 | 0.41 | 0.4 |
+| 10,000 | 0.373 | 0.0056 | 0.77 | 9.4 |
+| 18,000 | 0.366 | 0.0059 | 0.80 | 8.8 |
+
+z identifies new writers well, but writing with it lowers the flow loss by only
+1.6% (0.0059 of 0.372), and that gain had nearly stopped growing by step
+10,000. The style is known and mostly unused. Legibility with and without the
+style has not been recorded.
+
+### Demo suggestions
+
+Status: `done` ([demo_server.py](../scripts/demo_server.py),
+[modal_app.py](../scripts/modal_app.py))
+
+The hosted demo with Qwen4 35B A3B, `--llm-effort low` and a prompt asking for
+brief thinking. On boards given as LaTeX, so without recognizer errors, three
+runs of each:
+
+| Boards | Right | Median / slowest model time |
+|---|---|---|
+| simple, should suggest | 57 of 57 | 0.45 s / 0.65 s |
+| simple, should stay quiet | 54 of 54 (no false suggestions) | 0.40 s / 0.73 s |
+| harder (proofs, systems, long arithmetic) | 34 of 42 | 0.87 s / 2.14 s |
+
+The prompt was tuned on boards like the simple ones, so expect worse on real
+ones. Most of the harder misses are other wordings of a right answer; a real one
+is giving only one of an equation's two solutions. With thinking off, 10 of 38
+simple suggestions were wrong, for under 0.1 s saved.
+
+From pen-up to the first ink of a suggestion (`1+1=`, median of 5): 1.01 s, of
+which 0.45 s is the pause the page waits for, 0.28 s the model and 0.28 s the
+writer. It was 1.54 s with the server in us-east, away from the model.
+
 ## Planned
+
+### Getting the writer to use the style
+
+Status: `planned`
+
+Question: why does z identify a writer but barely change the ink? The options
+below and the `style_*.py` checks belong to the style work that is not on `viz`
+yet.
+
+1. Baseline: run the checks on `style_flow_head_kl8_tmean05`, without training.
+   They separate the likely causes.
+
+   | Check | Points to |
+   |---|---|
+   | `style_eval.py` | style learned per writer (gain only on seen writers), or costing legibility |
+   | `style_length_check.py` | width set by the point count rather than z |
+   | `style_noise_check.py` | style taken from the starting noise rather than z |
+   | `style_ref_sweep.py` | too little reference ink |
+
+2. Then change one thing per run, from the same `--init-from`, steps and seed as
+   the run above:
+
+   | Run | Flags | Tests |
+   |---|---|---|
+   | control | `--no-length-style` | the run above, with the current code |
+   | length | `--length-style` (now the default) | point count following the writer |
+   | no crops | `--unlabeled-null` | z only from other lines by the same writer |
+   | match | `--style-match-weight <w>` | rewarding ink the encoder places by its writer |
+   | tokens | `--style-tokens 8` | finer style; earlier helped mostly seen writers |
+   | sphere | `--latent sphere` | no norm for z to hide information in |
+
+Compare `val_writer_style_gain` (held-out writers only) and the recognizer's
+token error with the style on. A run wins only if the gain rises and legibility
+does not drop. The commands are in AGENTS.md; keep `--kl-target 8 --t-mean 0.5`,
+since the defaults differ, and `--corpus data/pooled_style_spline_corpus`, which
+that run used (AGENTS.md's example names `data/pooled_spline_corpus`).
+
+### A recognizer that tolerates stroke order
+
+Status: `planned`
+
+Add to `augment` a chance of reversing a stroke and of swapping strokes that are
+near each other in time, then retrain on `data/pooled_corpus` with `pooled_v1`'s
+settings. Success: the reversed and shuffled rows above fall well below 17% and
+40%, while the per-source validation errors stay within noise of `pooled_v1`'s.
+Fully shuffled order is harsher than real writing, so keep the swaps local.
+
+### A test set of real demo ink
+
+Status: `planned`
+
+Every number above comes from corpora, synthetic ink or typed boards. Collect
+about 50 boards written on the iPad with **Send ink**, each with what was meant,
+and keep them out of training. Report on them the recognizer's token error and,
+apart from it, how often a suggestion is wrong or unwanted.
 
 ### Font-rendered labels for legibility
 

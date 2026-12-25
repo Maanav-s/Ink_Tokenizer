@@ -326,7 +326,11 @@ optional extras: `render` (Hershey-Fonts, Pillow), `model` and `demo`
   user's text height on the same board in blue. Tapping the suggestion
   keeps it; writing anything else dismisses it. A toolbar has a pen, a stroke eraser, pen colours and undo/redo. The student writes the reply a few tokens at
   a time (`--chunk-tokens`) and, if it is a style student, in the style of
-  the user's own ink (`--style-guidance`). The heuristics (line splitting,
+  the user's own ink (`--style-guidance`). iPad browsers deliver pen samples
+  twice (WebKit bug 316105), so the page takes each sample once, by
+  timestamp. When a board is misread, **Send ink** logs its raw strokes on the
+  server (lines starting `INK`): look at those before blaming the
+  recognizer. The heuristics (line splitting,
   cutting the reply into chunks, laying chunks out by their typeset boxes,
   placing the reply)
   are in [demo_heuristics.py](scripts/demo_heuristics.py). The model has
@@ -349,7 +353,9 @@ optional extras: `render` (Hershey-Fonts, Pillow), `model` and `demo`
   Claude.
   Visitors need `?key=<DEMO_KEY>` in the URL, and a page idle for 5 minutes
   is disconnected until the next pen-down, so the container can stop.
-  Changing `DEMO_KEY` or `LLM_API_KEY` in `.env` takes a redeploy.
+  Changing `DEMO_KEY`, `LLM_API_KEY` or the Modal token in `.env` takes a
+  redeploy. It runs in us-west, next to the LLM, which saves about 0.5 s per
+  suggestion at 1.75x Modal's base price.
 - Environment: uv on the host, with `.venv` synced to `uv.lock` (uv fetches
   Python 3.13 itself). The host needs a C compiler, because Triton builds its
   kernel launchers at runtime. The `model` extra pins torch 2.9 and prebuilt
@@ -420,6 +426,14 @@ CUDA_VISIBLE_DEVICES=0 uv run python scripts/measure_legibility.py --student mod
     --recognizer models/recognizer/<run>/checkpoint.pt $WB
 CUDA_VISIBLE_DEVICES=0 uv run python scripts/train_flow_legibility.py --run-dir models/student/<name> \
     --init-from models/student/spline_flow/checkpoint.pt --recognizer models/recognizer/<run>/checkpoint.pt $WB
+# Try checkpoints in the demo: locally (http://localhost:8000), or hosted, where a running
+# container keeps the old ones until it is stopped.
+CUDA_VISIBLE_DEVICES=0 uv run python scripts/demo_server.py --student models/student/<name>/checkpoint.pt \
+    --recognizer models/recognizer/<name>/checkpoint.pt
+MODAL="uv run --env-file .env modal"
+$MODAL volume put ink-demo-models models/student/<name>/checkpoint.pt /student.pt --force   # or /recognizer.pt
+$MODAL container list && $MODAL container stop <id>
+$MODAL app logs ink-demo --since 1h --timestamps --search INK   # boards sent with "Send ink"
 # Reflow a flow student to sample in --student-steps Euler steps (default 4).
 CUDA_VISIBLE_DEVICES=0 uv run python scripts/train_reflow.py --run-dir models/student/<name>_reflow \
     --teacher models/student/<name>/checkpoint.pt $WB
