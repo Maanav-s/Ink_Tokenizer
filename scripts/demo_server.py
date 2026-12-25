@@ -10,13 +10,16 @@ messages:
   page -> server
     {"type": "add", "strokes": [[[x, y], ...], ...], "user": [bool]}   strokes appended to the board
     {"type": "set", "strokes": [...], "user": [bool]}                   the whole board (erase, undo, ...)
-    {"type": "suggest", "id", "board_width", "style": bool, "instruction": str | null}
+    {"type": "suggest", "id", "board_width", "style": bool, "mode": "autocomplete" | "tutor" | "instruction",
+     "instruction": str}                                                ("instruction" mode only)
     {"type": "cancel"}                                                  the pen is down again
     {"type": "log_ink", "strokes": [...], ...}                          print the board to the log ("Send ink")
   server -> page
     {"type": "lines", "lines": [{"latex", "box", "strokes": [stroke indices]}], "current": k, "read_ms"}
     {"type": "reply", "id", "latex", "place", "line", "calls": [{"code", "result"}], "llm_ms"}
     {"type": "ink", "id", "strokes": [...], "chunks": [...], "styled": bool, "write_ms"}
+    {"type": "corrections", "id", "corrections": [{"line", "latex"}], "calls", "llm_ms"}     (tutor mode)
+    {"type": "correction_ink", "id", "index", "strokes": [...], "chunks", "styled", "write_ms"}  one per correction
     {"type": "error", "message", "id"?}
     {"type": "done", "id"}                                              the last message for a suggest
     {"type": "llm", "ready": bool}                                      on connecting, and once the LLM is up
@@ -24,8 +27,9 @@ messages:
     {"type": "closing", "reason": "key" | "idle"}                       the page should not reconnect by itself
 
 "user" marks the writer's own strokes (not kept suggestions), which "style" writes the reply
-in. Without "instruction", Claude suggests what comes next: the rest of line k, the one written
-last, or the next line, and "latex" may be empty. A board change or "cancel" cancels the
+in. In autocomplete mode Claude suggests what comes next: the rest of line k, the one written
+last, or the next line, and "latex" may be empty. In tutor mode (experimental) it lists the lines
+with a mistake, each with its corrected version, which the student writes above the line. A board change or "cancel" cancels the
 suggestion in progress, Claude's request included, and it ends with "done" and nothing else.
 
 The board is cut into lines of handwriting (demo_heuristics.split_lines), each
@@ -78,7 +82,8 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
 
 from demo_heuristics import (PLACES, SPACING, chunk_tokens, drop_unmatched_braces, layout_chunks, line_box,
-                             place_reply, room, split_lines, split_reply, to_latex, visible_braces)
+                             place_correction, place_reply, room, split_lines, split_reply, to_latex,
+                             visible_braces)
 from ink_corpus import MAX_TEXT, PAD, char_tokens, split_text
 from mathwriting_corpus import to_offsets
 from python_tool import PythonTool
@@ -151,6 +156,20 @@ Most pauses are of the last kind.
 The user is waiting with the pen in hand, so think in a sentence or two at most, then answer. For anything you
 cannot do at once in your head, go straight to the tool rather than working it out."""
 
+TUTOR = """The user is a student working by hand on a whiteboard, and a recognizer read each line written so far as
+the LaTeX below; words come as \\text{{...}}. You check the work and point out mistakes, as a tutor looking over
+their shoulder would: a wrong calculation, a wrong algebra step, a dropped sign or term, a misused rule, a false
+statement. For each line with a mistake, give its number and the whole line as it should read, as one line of
+LaTeX that changes as little as possible: no $ signs, no code fences, no explanation. The correction is
+handwritten in red above the line.
+
+Mark a mistake only on the line where it is made: later lines that follow correctly from a wrong line are not
+mistakes. Unfinished work is not a mistake, and neither is a correct step you would have done differently, or
+style. The recognizer misreads symbols at times (a 5 for an s, a lost minus sign), so when a line would be
+correct with a likely misreading undone, take it as correct. A false alarm is worse than a missed mistake: when
+unsure, leave the line out. Most of the time there is nothing to correct.
+""" + TOOLS + VOCABULARY
+
 # Handwritten, \cos is just the letters cos, and the student has no tokens for these commands.
 OPERATOR_NAMES = {"sin", "cos", "tan", "cot", "sec", "csc", "arcsin", "arccos", "arctan", "sinh", "cosh",
                   "tanh", "coth", "log", "ln", "lg", "exp", "lim", "liminf", "limsup", "max", "min", "sup",
@@ -174,6 +193,18 @@ REPLY_TEXT = """
 Format of your reply: the first line is the place and the line number, such as "continue 1" or "below 2", and the
 LaTeX follows from the second line on. To suggest nothing, reply with just the word nothing."""
 REPLY_PATTERN = re.compile(rf"\s*({'|'.join(PLACES)}) (?:line )?(\d+)[ \t]*(?:\n(.*))?", re.DOTALL)
+# The same pair for tutor mode.
+CORRECTIONS_FORMAT = {"type": "json_schema", "schema": {
+    "type": "object", "required": ["corrections"], "additionalProperties": False, "properties": {
+        "corrections": {"type": "array", "description": "One per line with a mistake; empty if there is none.", "items": {
+            "type": "object", "required": ["line", "latex"], "additionalProperties": False, "properties": {
+                "line": {"type": "integer", "description": "The number of the line with the mistake."},
+                "latex": {"type": "string", "description": "The whole line, corrected."}}}}}}}
+CORRECTIONS_TEXT = """
+
+Format of your reply: one line per correction, with the number of the wrong line, a colon and the corrected LaTeX,
+such as "2: x=4". If there is nothing to correct, reply with just the word nothing."""
+CORRECTION_PATTERN = re.compile(r"(?:line )?(\d+): *(.+)", re.IGNORECASE)
 PYTHON_TOOL = {"name": "python", "description": "Run Python code and return what it prints and the value of its last "
                "expression. `from sympy import *` is done; numpy is np. Calls share no state.",
                "schema": {"type": "object", "properties": {"code": {"type": "string"}}, "required": ["code"],
@@ -192,6 +223,29 @@ def load_env(path):
         if line and not line.startswith("#") and "=" in line:
             key, value = line.split("=", 1)
             os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
+
+
+def parse_reply(text):
+    """A reply in the REPLY_TEXT format -> the REPLY_FORMAT dict."""
+    if text.strip().lower() in ("", "nothing"):
+        return {"latex": "", "place": "continue", "line": 0}
+    match = REPLY_PATTERN.fullmatch(text)
+    if match is None:
+        raise ValueError(f"the model's reply names no place: {text[:100]!r}")
+    return {"latex": match[3] or "", "place": match[1], "line": int(match[2])}
+
+
+def parse_corrections(text):
+    """A reply in the CORRECTIONS_TEXT format -> the CORRECTIONS_FORMAT dict."""
+    if text.strip().lower() in ("", "nothing"):
+        return {"corrections": []}
+    corrections = []
+    for line in filter(None, map(str.strip, text.splitlines())):
+        match = CORRECTION_PATTERN.fullmatch(line)
+        if match is None:
+            raise ValueError(f"the model's correction names no line: {line[:100]!r}")
+        corrections.append({"line": int(match[1]), "latex": match[2]})
+    return {"corrections": corrections}
 
 
 def as_arrays(strokes):
@@ -306,9 +360,7 @@ class Demo:
         next, and may reply with nothing."""
         if instruction is None and not any(line["latex"].strip() for line in lines):
             return {"latex": "", "place": "below", "line": current}
-        prompt = AUTOCOMPLETE if instruction is None else INSTRUCTION
-        vocabulary = [t for t in self.student_token if t not in HIDDEN_TOKENS and not t.isspace()]
-        system = prompt.format(max_text=MAX_TEXT, vocabulary="\n".join(vocabulary))
+        system = self.system_prompt(AUTOCOMPLETE if instruction is None else INSTRUCTION)
         content = "\n".join(
             f"Line {k + 1} (box left {b['left']:.0f}, top {b['top']:.0f}, right {b['right']:.0f}, "
             f"bottom {b['bottom']:.0f}; room for {after} symbols after it, {below} on a new line below it): "
@@ -320,17 +372,40 @@ class Demo:
             content = f"Instruction: {instruction}\n\n{content}"
         calls = []
         if self.llm_url:
-            reply = await asyncio.to_thread(self.ask_local, system, content, calls)
+            reply = parse_reply(await asyncio.to_thread(self.ask_local, system + REPLY_TEXT, content, calls))
         else:
-            reply = await self.ask_claude(system, content, calls)
+            reply = await self.ask_claude(system, content, calls, REPLY_FORMAT)
         print(f"reply {reply['latex']!r} {reply['place']} line {reply['line']} calls={calls}", flush=True)
-        reply_lines = [re.sub(r"^\$+|\$+$", "", line.strip().strip("`").strip()).strip()
-                       for line in re.split(r"\n|\\\\", reply["latex"])]
-        reply_lines = [to_latex(drop_unmatched_braces(split_text(line, self.tokenizer))) for line in reply_lines]
+        reply_lines = [self.clean_line(line) for line in re.split(r"\n|\\\\", reply["latex"])]
         reply["line"] = min(max(reply["line"] - 1, 0), len(lines) - 1)
         reply["latex"] = "\n".join(line for line in reply_lines if line.strip())
         reply["calls"] = calls
         return reply
+
+    async def ask_corrections(self, lines, current):
+        """Tutor mode: the lines (0-based) the LLM finds a mistake in, with their corrected LaTeX."""
+        calls = []
+        if not any(line["latex"].strip() for line in lines):
+            return {"corrections": [], "calls": calls}
+        system = self.system_prompt(TUTOR)
+        content = "\n".join(f"Line {k + 1}: {line['latex']}" for k, line in enumerate(lines))
+        content += f"\n\nThe user wrote on line {current + 1} last, so it may be unfinished."
+        if self.llm_url:
+            reply = parse_corrections(await asyncio.to_thread(self.ask_local, system + CORRECTIONS_TEXT, content, calls))
+        else:
+            reply = await self.ask_claude(system, content, calls, CORRECTIONS_FORMAT)
+        print(f"corrections {reply['corrections']} calls={calls}", flush=True)
+        corrections = [{"line": c["line"] - 1, "latex": self.clean_line(c["latex"])} for c in reply["corrections"]
+                       if 1 <= c["line"] <= len(lines)]
+        return {"corrections": corrections, "calls": calls}
+
+    def system_prompt(self, prompt):
+        vocabulary = [t for t in self.student_token if t not in HIDDEN_TOKENS and not t.isspace()]
+        return prompt.format(max_text=MAX_TEXT, vocabulary="\n".join(vocabulary))
+
+    def clean_line(self, line):
+        line = re.sub(r"^\$+|\$+$", "", line.strip().strip("`").strip()).strip()
+        return to_latex(drop_unmatched_braces(split_text(line, self.tokenizer)))
 
     def run_python(self, code, calls):
         """The python tool's output. calls logs each call, which the page shows."""
@@ -341,8 +416,8 @@ class Demo:
         calls.append({"code": code, "result": result})
         return result
 
-    async def ask_claude(self, system, content, calls):
-        """The reply as a dict (REPLY_FORMAT), from Claude, which may call the python tool first."""
+    async def ask_claude(self, system, content, calls, reply_format):
+        """The reply as a dict (reply_format), from Claude, which may call the python tool first."""
         import anthropic
 
         if self.client is None:
@@ -359,7 +434,7 @@ class Demo:
                 model=self.model,
                 max_tokens=16000,
                 **fallback,
-                output_config={"effort": "low", "format": REPLY_FORMAT},
+                output_config={"effort": "low", "format": reply_format},
                 system=system,
                 messages=messages,
                 tools=tools,
@@ -413,9 +488,9 @@ class Demo:
                 raise
 
     def ask_local(self, system, content, calls):
-        """The reply as a dict, from an OpenAI-compatible server, as ask_claude. A cancelled suggestion
+        """The reply's text, from an OpenAI-compatible server, as ask_claude. A cancelled suggestion
         doesn't stop the request in progress."""
-        messages = [{"role": "system", "content": system + REPLY_TEXT}, {"role": "user", "content": content}]
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": content}]
         for _ in range(MAX_ROUNDS):
             message = self.complete({
                 "model": self.llm_model, "max_tokens": 8000, "temperature": 0, "messages": messages,
@@ -424,13 +499,7 @@ class Demo:
                     "name": PYTHON_TOOL["name"], "description": PYTHON_TOOL["description"],
                     "parameters": PYTHON_TOOL["schema"]}}]})
             if not message.get("tool_calls"):
-                text = message["content"] or ""
-                if text.strip().lower() in ("", "nothing"):
-                    return {"latex": "", "place": "continue", "line": 0}
-                match = REPLY_PATTERN.fullmatch(text)
-                if match is None:
-                    raise ValueError(f"the model's reply names no place: {text[:100]!r}")
-                return {"latex": match[3] or "", "place": match[1], "line": int(match[2])}
+                return message["content"] or ""
             messages.append({"role": "assistant", "content": message.get("content") or "",
                              "tool_calls": message["tool_calls"]})
             for call in message["tool_calls"]:
@@ -514,7 +583,11 @@ class Demo:
             xy = np.cumsum(offsets[:, :2] * self.std[:2] + self.mu[:2], axis=0)
             ends = np.flatnonzero(offsets[:, 2] > 0.5) + 1
             inks.append([s for s in np.split(xy, ends) if len(s)])
-        placed = place_reply(layout_chunks(chunks, inks), board_lines, place, line, board_width)
+        strokes = layout_chunks(chunks, inks)
+        if place == "correction":
+            placed = place_correction(strokes, board_lines, line, board_width)
+        else:
+            placed = place_reply(strokes, board_lines, place, line, board_width)
         # layout_chunks keeps every stroke, in order, so each line of the reply is a run of them.
         counts = [sum(len(inks[k]) for k in range(start, start + len(c)))
                   for c, start in zip(chunks, np.cumsum([0] + [len(c) for c in chunks]))]
@@ -627,9 +700,12 @@ class Session:
             if lines is None:
                 raise ValueError("the board has not been read")
             board_lines = [{"latex": line["latex"], "box": line["box"]} for line in lines]
+            if message["mode"] == "tutor":
+                await self.correct(request_id, board_lines, current, style, message["board_width"])
+                return
             start = time.perf_counter()
-            reply = await self.demo.ask(board_lines, current, message.get("instruction"),
-                                               message["board_width"])
+            instruction = message["instruction"] if message["mode"] == "instruction" else None
+            reply = await self.demo.ask(board_lines, current, instruction, message["board_width"])
             await self.send({"type": "reply", "id": request_id, **reply, "llm_ms": ms(start)})
             if reply["latex"]:
                 start = time.perf_counter()
@@ -644,6 +720,23 @@ class Session:
                 await self.send({"type": "ink", "id": request_id, **written, "write_ms": ms(start)})
         except Exception as e:
             await self.send({"type": "error", "id": request_id, "message": f"{type(e).__name__}: {e}"})
+
+    async def correct(self, request_id, board_lines, current, style, board_width):
+        start = time.perf_counter()
+        reply = await self.demo.ask_corrections(board_lines, current)
+        await self.send({"type": "corrections", "id": request_id, **reply, "llm_ms": ms(start)})
+        for index, correction in enumerate(reply["corrections"]):
+            start = time.perf_counter()
+            try:
+                written = await asyncio.to_thread(self.demo.locked, self.demo.write, correction["latex"], style,
+                                                  board_lines, "correction", correction["line"], board_width)
+            except ValueError as e:
+                # One the student can't write doesn't hold back the others.
+                await self.send({"type": "error", "id": request_id, "message": f"line {correction['line'] + 1}: {e}"})
+                continue
+            del written["line_strokes"]
+            await self.send({"type": "correction_ink", "id": request_id, "index": index, **written,
+                             "write_ms": ms(start)})
 
 
 def make_app(demo, key=None, idle_seconds=None):

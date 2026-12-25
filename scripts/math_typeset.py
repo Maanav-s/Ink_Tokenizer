@@ -33,7 +33,8 @@ them; MathWriting's labels never use \\left and \\right.
 
 Options: frac_order "num_bar_den" (default) or "bar_num_den"; radical_bar
 "joined" (default: the radical sign and its overbar are one stroke written
-before the radicand) or "after" (sign, radicand, then the bar).
+before the radicand) or "after" (sign, radicand, then the bar); on_baseline
+(default none): characters taken not to descend, for ink that isn't a pool font's.
 
 Vertical metrics are per character class rather than per font, so a layout
 measured with PoolMetrics bounds the ink of every font in the pool.
@@ -523,11 +524,12 @@ def _spacing(left, right):
 
 class _Typesetter:
     def __init__(self, latex, h, font, options):
-        unknown = set(options) - {"frac_order", "radical_bar"}
+        unknown = set(options) - {"frac_order", "radical_bar", "on_baseline"}
         if unknown:
             raise ValueError(f"unknown math options {sorted(unknown)}")
         self.frac_order = options.get("frac_order", "num_bar_den")
         self.radical_bar = options.get("radical_bar", "joined")
+        self.on_baseline = options.get("on_baseline", "")
         if self.frac_order not in ("num_bar_den", "bar_num_den"):
             raise ValueError(f"unknown frac_order {self.frac_order!r}")
         if self.radical_bar not in ("joined", "after"):
@@ -575,7 +577,7 @@ class _Typesetter:
             a = 0.86 * s
         else:
             a = (1 - self.font.base) * s
-        if ch in NO_DESC:
+        if ch in NO_DESC or ch in self.on_baseline:
             d = 0.02 * s if ch not in ",;" else 0.18 * s
         elif ch in DEEP:
             d = 0.46 * s

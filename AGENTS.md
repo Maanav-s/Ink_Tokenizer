@@ -319,12 +319,17 @@ optional extras: `render` (Hershey-Fonts, Pillow), `model` and `demo`
   shows each stage's time): the board is cut
   into lines of handwriting and the recognizer reads each line, Claude
   replies in LaTeX limited to the student's vocabulary (following a typed
-  instruction, or, with Autocomplete on, suggesting what comes next after a
+  instruction, or, in Autocomplete mode, the default, suggesting what comes next after a
   pause: the rest of the line or the next line), possibly over several lines,
   along with where it goes relative to one line (continue it, or below,
   above, right or left of it), and the student's ink is drawn there at the
   user's text height on the same board in blue. Tapping the suggestion
-  keeps it; writing anything else dismisses it. A toolbar has a pen, a stroke eraser, pen colours and undo/redo. The student writes the reply a few tokens at
+  keeps it; writing anything else dismisses it. **Tutor mode is
+  experimental** and an exception to the scope above, since it judges content:
+  after a pause the LLM lists the lines with a mistake, the page draws a red
+  squiggle under each, and the student writes the corrected line in red above
+  it (beside it when there is no space). The marks are not board ink; they
+  stay until the next check, Undo or Clear. A toolbar has a pen, a stroke eraser, pen colours and undo/redo. The student writes the reply a few tokens at
   a time (`--chunk-tokens`) and, if it is a style student, in the style of
   the user's own ink (`--style-guidance`). iPad browsers deliver pen samples
   twice (WebKit bug 316105), so the page takes each sample once, by

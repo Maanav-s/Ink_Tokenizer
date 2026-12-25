@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Ink Demo</title>
 <style>
-  :root { --bg: #f6f6f4; --panel: #fff; --ink: #1b1b1b; --muted: #6b6b6b; --line: #d9d9d4; --accent: #2457c5; --suggestion: #1f6feb; --error: #b3261e; --line-box: #e0a030; }
+  :root { --bg: #f6f6f4; --panel: #fff; --ink: #1b1b1b; --muted: #6b6b6b; --line: #d9d9d4; --accent: #2457c5; --suggestion: #1f6feb; --error: #b3261e; --correction: #e5262b; --line-box: #e0a030; }
   * { box-sizing: border-box; }
   body { margin: 0; padding: 16px; background: var(--bg); color: var(--ink); font: 16px/1.4 system-ui, sans-serif; }
   /* Long-press on iPad otherwise selects text or opens the magnifier mid-stroke. */
@@ -19,6 +19,7 @@
   .controls { display: flex; gap: 10px; margin-top: 12px; flex-wrap: wrap; align-items: center; }
   input[type=text] { flex: 1; min-width: 200px; min-height: 44px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; font: inherit; -webkit-user-select: text; user-select: text; }
   input[type=text]:disabled { opacity: 0.5; }
+  select { min-height: 44px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--ink); font: inherit; }
   .toggle { display: flex; align-items: center; gap: 6px; min-height: 44px; }
   .toggle input { width: 20px; height: 20px; }
   button { min-height: 44px; min-width: 72px; padding: 8px 16px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--ink); font: inherit; cursor: pointer; }
@@ -65,10 +66,14 @@
   <div class="latex">writer: <span id="chunks"></span></div>
 </div>
 <div class="controls">
-  <label class="toggle"><input type="checkbox" id="autocomplete"> Autocomplete</label>
+  <select id="mode" aria-label="Mode">
+    <option value="autocomplete" selected>Autocomplete</option>
+    <option value="tutor">Tutor (experimental)</option>
+    <option value="instruction">Instruction</option>
+  </select>
   <label class="toggle"><input type="checkbox" id="autosend" checked> Auto-send</label>
   <label class="toggle"><input type="checkbox" id="mystyle" checked> Match my style</label>
-  <label class="toggle"><input type="checkbox" id="showlines" checked> Show lines</label>
+  <label class="toggle"><input type="checkbox" id="showlines"> Show lines</label>
   <input type="text" id="instruction" value="Simplify this expression.">
   <button id="keep" disabled>Keep</button>
   <button id="send" class="primary">Send</button>
@@ -78,9 +83,24 @@
 <script>
 const board = document.getElementById("board");
 const status = document.getElementById("status");
-const autocomplete = document.getElementById("autocomplete");
+const mode = document.getElementById("mode");
 const instruction = document.getElementById("instruction");
-autocomplete.onchange = () => { instruction.disabled = autocomplete.checked; };
+const showMode = () => { instruction.disabled = mode.value !== "instruction"; };
+// Called once too, since a browser may restore the last choice on a reload.
+showMode();
+mode.onchange = () => {
+  showMode();
+  clearTimeout(pauseTimer);
+  // An answer still on its way was asked for in the other mode.
+  edits++;
+  if (pending) transmit({ type: "cancel" });
+  suggestion = null;
+  marks = [];
+  redraw();
+  // An instruction has to be typed first.
+  if (mode.value === "instruction") sentEdits = edits;
+  else if (autosend.checked) pauseTimer = setTimeout(sendIfNew, PAUSE_MS);
+};
 let strokes = [];
 // Parallel to strokes: false for a kept suggestion, so the writer's own ink never sets the style.
 let fromUser = [];
@@ -99,6 +119,9 @@ showLines.onchange = () => redraw();
 let current = null;
 // {strokes}: the student's ink, already placed on the board by the server.
 let suggestion = null;
+// Tutor mode's corrections: {box, strokes}, the wrong line's box and the student's ink, once written.
+// They stay up while the writer fixes the line, until the next check answers.
+let marks = [];
 const autosend = document.getElementById("autosend");
 const PAUSE_MS = 450;
 // Bumped on every change to the board, so a reply to an older board is thrown away.
@@ -142,6 +165,14 @@ function drawStrokes(ctx, list, transform = p => p) {
   }
 }
 
+function drawSquiggle(ctx, box) {
+  const y = box.bottom + 6;
+  ctx.beginPath();
+  ctx.moveTo(box.left, y);
+  for (let x = box.left; x <= box.right; x += 1) ctx.lineTo(x, y + 3 * Math.sin((x - box.left) / 2.5));
+  ctx.stroke();
+}
+
 function bounds(list) {
   const points = list.flat();
   const xs = points.map(p => p[0]), ys = points.map(p => p[1]);
@@ -168,6 +199,11 @@ function redraw() {
     ctx.strokeStyle = colors[i];
     drawStrokes(ctx, [stroke]);
   });
+  ctx.strokeStyle = style.getPropertyValue("--correction");
+  for (const mark of marks) {
+    drawSquiggle(ctx, mark.box);
+    drawStrokes(ctx, mark.strokes);
+  }
   document.getElementById("undo").disabled = !suggestion && !undoStack.length;
   document.getElementById("redo").disabled = !redoStack.length;
 }
@@ -374,6 +410,7 @@ function sendIfNew() {
 document.getElementById("undo").onclick = () => {
   clearTimeout(pauseTimer);
   edits++;
+  marks = [];
   if (suggestion) {
     suggestion = null;
     document.getElementById("reply").textContent = "";
@@ -389,6 +426,7 @@ document.getElementById("redo").onclick = () => {
   if (!redoStack.length) return;
   clearTimeout(pauseTimer);
   edits++;
+  marks = [];
   suggestion = null;
   undoStack.push(snapshot());
   restore(redoStack.pop());
@@ -422,6 +460,7 @@ document.getElementById("clear").onclick = () => {
   fromUser = [];
   colors = [];
   lines = [];
+  marks = [];
   suggestion = null;
   syncBoard();
   redraw();
@@ -500,6 +539,7 @@ function connect() {
 function receive(message) {
   if (message.type === "lines") {
     lines = message.lines;
+    if (!lines.length) marks = [];
     readMs = message.read_ms;
     document.getElementById("read").textContent = lines.map(l => l.latex).join("\n");
     redraw();
@@ -516,6 +556,22 @@ function receive(message) {
     document.getElementById("chunks").textContent =
       message.chunks.join("  |  ") + (message.styled ? "   (in your style)" : "");
     suggestion = { strokes: message.strokes };
+    redraw();
+    setStatus(`read ${readMs} ms (while writing) · LLM ${pending.llmMs} ms · write ${message.write_ms} ms · ` +
+              `${Math.round(performance.now() - pending.started)} ms from send to ink`);
+  } else if (message.type === "corrections" && fresh) {
+    pending.llmMs = message.llm_ms;
+    marks = message.corrections.map(c => ({ box: lines[c.line].box, strokes: [] }));
+    redraw();
+    const calls = message.calls.map(c => `   [python: ${c.code} → ${c.result}]`).join("");
+    document.getElementById("reply").textContent =
+      message.corrections.map(c => `line ${c.line + 1}: ${c.latex}`).join("\n") + calls;
+    document.getElementById("chunks").textContent = "";
+    setStatus(marks.length ? "writing…" : `no mistakes found · LLM ${message.llm_ms} ms`);
+  } else if (message.type === "correction_ink" && fresh) {
+    document.getElementById("chunks").textContent +=
+      message.chunks.join("  |  ") + (message.styled ? "   (in your style)" : "") + "\n";
+    marks[message.index].strokes = message.strokes;
     redraw();
     setStatus(`read ${readMs} ms (while writing) · LLM ${pending.llmMs} ms · write ${message.write_ms} ms · ` +
               `${Math.round(performance.now() - pending.started)} ms from send to ink`);
@@ -567,7 +623,7 @@ function send() {
   setStatus("asking the LLM…");
   transmit({ type: "suggest", id: edits, board_width: board.clientWidth,
              style: document.getElementById("mystyle").checked,
-             instruction: autocomplete.checked ? null : instruction.value });
+             mode: mode.value, instruction: instruction.value });
 }
 
 // Whatever changes the board's size (a resize, the controls wrapping), its pixel buffer must follow,

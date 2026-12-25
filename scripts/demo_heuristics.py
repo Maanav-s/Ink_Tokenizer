@@ -17,7 +17,8 @@ one with capitals.
 
 place_reply: the written reply -> its place on the board, from a relation the
 LLM picks (continue a line, below it, ...) and the size and baseline of the
-user's own lines, since the LLM judged pixel boxes poorly.
+user's own lines, since the LLM judged pixel boxes poorly. place_correction does it
+for tutor mode, in the space above the wrong line.
 """
 import numpy as np
 
@@ -56,7 +57,14 @@ REPLY_SCALE = 0.88
 # A written symbol's width, with its spacing, in text heights: written replies measured about 0.65,
 # and this leaves a margin for Claude's count.
 SYMBOL_WIDTH = 0.8
+# A correction shrinks to fit between its line and the one above, down to this fraction of the reply
+# size; with less space than that it goes beside the line.
+MIN_CORRECTION_SCALE = 0.45
 PLACES = ("continue", "below", "above", "right", "left")
+# Handwritten, these end on the baseline (measured on the student's ink, which learned from people's). The
+# typesetter leaves them room to descend, since they do in some of its fonts, and a line with an x in it
+# then got its baseline too high.
+ON_BASELINE = "dkxzGHJKLNQRUXYZ()"
 # A chunk box is never flatter than this, so a lone "-" isn't scaled from nothing.
 MIN_BOX = 0.15
 
@@ -359,7 +367,7 @@ def typeset_box(latex):
     if _metrics is None:
         _metrics = PoolMetrics()
     try:
-        eq = math_typeset.typeset(latex, 1.0, _metrics)
+        eq = math_typeset.typeset(latex, 1.0, _metrics, {"on_baseline": ON_BASELINE})
     except (ValueError, KeyError):
         return None
     return eq.width, eq.ascent, eq.descent
@@ -471,3 +479,21 @@ def place_reply(strokes, lines, place, line, board_width):
     if place in ("below", "above"):
         dx -= max(0.0, min(dx + x1 - board_width, dx + x0))
     return [np.asarray(s) * unit + (dx, dy) for s in strokes]
+
+
+def place_correction(strokes, lines, line, board_width):
+    """Move a written correction above lines[line], shrunk to fit under the line before it (or the
+    board's top edge)."""
+    box = lines[line]["box"]
+    gap = 0.5 * LINE_GAP * reply_unit(lines)
+    ceiling = max((l["box"]["bottom"] for k, l in enumerate(lines) if k != line and l["box"]["top"] < box["top"]),
+                  default=0.0)
+    ink = np.concatenate(strokes)
+    height = max(np.ptp(ink[:, 1]) * reply_unit(lines), 1e-6)
+    scale = min(1.0, (box["top"] - ceiling - 2 * gap) / height)
+    if scale < MIN_CORRECTION_SCALE:
+        return place_reply(strokes, lines, "right", line, board_width)
+    placed = place_reply(strokes, lines, "above", line, board_width)
+    placed_ink = np.concatenate(placed)
+    corner = np.array([placed_ink[:, 0].min(), placed_ink[:, 1].max()])
+    return [(s - corner) * scale + (corner[0], box["top"] - gap) for s in placed]
