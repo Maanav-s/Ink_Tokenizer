@@ -36,6 +36,13 @@
   button.swatch { min-width: 44px; width: 44px; padding: 0; display: grid; place-items: center; }
   button.swatch span { width: 24px; height: 24px; border-radius: 50%; background: var(--c); }
   button.swatch[aria-pressed=true] { box-shadow: inset 0 0 0 2px var(--c); border-color: var(--c); }
+  #server { margin-left: auto; flex: none; display: flex; gap: 8px; align-items: center; padding-right: 4px; color: var(--muted); font-size: 14px; white-space: nowrap; }
+  #server::before { content: ""; width: 10px; height: 10px; border-radius: 50%; background: var(--dot); }
+  #server { --dot: #9a9a94; }
+  #server.loading { --dot: #e0a030; }
+  #server.ready { --dot: #2e9e5b; }
+  #server.loading::before { animation: pulse 1.2s ease-in-out infinite alternate; }
+  @keyframes pulse { to { opacity: 0.25; } }
 </style>
 </head>
 <body>
@@ -49,10 +56,11 @@
     <button id="undo">Undo</button>
     <button id="redo" disabled>Redo</button>
     <button id="clear">Clear</button>
+    <span id="server" role="status"></span>
   </div>
   <div class="board-area"><canvas id="board"></canvas></div>
   <div class="latex">read: <span id="read"></span></div>
-  <div class="latex">claude: <span id="reply"></span></div>
+  <div class="latex">llm: <span id="reply"></span></div>
   <div class="latex">writer: <span id="chunks"></span></div>
 </div>
 <div class="controls">
@@ -259,6 +267,11 @@ for (const type of ["touchstart", "touchmove", "touchend"])
 const erases = e => tool === "eraser" || (e.pointerType === "pen" && (e.buttons & 32));
 
 board.addEventListener("pointerdown", e => {
+  if (asleep) {
+    asleep = false;
+    setStatus("reconnecting…");
+    connect();
+  }
   if (!draws(e) || current || erasing) return;
   board.setPointerCapture(e.pointerId);
   currentPointer = e.pointerId;
@@ -417,6 +430,10 @@ let synced = [];
 // The suggestion in progress: {id, started}. Its id is edits when it was asked for.
 let pending = null;
 let readMs = 0;
+// Why the server is about to close the connection ("key" or "idle"), if it said so.
+let closing = null;
+// Disconnected for being idle, which lets the host shut the server down until the next pen-down.
+let asleep = false;
 
 function transmit(message) {
   if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
@@ -432,8 +449,17 @@ function syncBoard() {
   synced = [...strokes];
 }
 
+// Whether the server is up and its LLM has loaded: "loading", "ready" or "" (disconnected).
+function setServer(state, text) {
+  const server = document.getElementById("server");
+  server.className = state;
+  server.textContent = text;
+}
+
 function connect() {
-  socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
+  setServer("loading", "Connecting to server…");
+  socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws${location.search}`);
+  closing = null;
   socket.onopen = () => {
     // A new connection is a new board on the server.
     synced = [];
@@ -443,6 +469,16 @@ function connect() {
   socket.onmessage = e => receive(JSON.parse(e.data));
   socket.onclose = () => {
     if (pending) finish(pending.id);
+    setServer("", closing === "idle" ? "Server asleep" : "Not connected");
+    if (closing === "key") {
+      setStatus("this link has no valid key; ask for the full link", true);
+      return;
+    }
+    if (closing === "idle") {
+      asleep = true;
+      setStatus("paused while idle; write to reconnect");
+      return;
+    }
     setStatus("lost the server, reconnecting…", true);
     setTimeout(connect, 1000);
   };
@@ -459,20 +495,26 @@ function receive(message) {
   const fresh = pending && message.id === pending.id && edits === message.id;
   if (message.type === "reply" && fresh) {
     pending.llmMs = message.llm_ms;
+    const solves = (message.solves || []).map(s => `   [SymPy ${s.expr} → ${s.result}]`).join("");
     document.getElementById("reply").textContent =
-      message.latex && `${message.latex}   (${message.place} line ${message.line + 1})`;
-    setStatus(message.latex ? "writing…" : `no suggestion · Claude ${message.llm_ms} ms`);
+      (message.latex && `${message.latex}   (${message.place} line ${message.line + 1})`) + solves;
+    setStatus(message.latex ? "writing…" : `no suggestion · LLM ${message.llm_ms} ms`);
   } else if (message.type === "ink" && fresh) {
     document.getElementById("chunks").textContent =
       message.chunks.join("  |  ") + (message.styled ? "   (in your style)" : "");
     suggestion = { strokes: message.strokes };
     redraw();
-    setStatus(`read ${readMs} ms (while writing) · Claude ${pending.llmMs} ms · write ${message.write_ms} ms · ` +
+    setStatus(`read ${readMs} ms (while writing) · LLM ${pending.llmMs} ms · write ${message.write_ms} ms · ` +
               `${Math.round(performance.now() - pending.started)} ms from send to ink`);
   } else if (message.type === "error" && (message.id === undefined || fresh)) {
     setStatus(message.message, true);
   } else if (message.type === "done") {
     finish(message.id);
+  } else if (message.type === "llm") {
+    if (message.ready) setServer("ready", "Ready");
+    else setServer("loading", "LLM loading, about 3 min…");
+  } else if (message.type === "closing") {
+    closing = message.reason;
   }
 }
 
@@ -499,7 +541,7 @@ function send() {
   sendButton.disabled = true;
   suggestion = null;
   redraw();
-  setStatus("asking Claude…");
+  setStatus("asking the LLM…");
   transmit({ type: "suggest", id: edits, board_width: board.clientWidth,
              style: document.getElementById("mystyle").checked,
              instruction: autocomplete.checked ? null : instruction.value });

@@ -24,6 +24,10 @@ demo = [
     "uvicorn",
     # uvicorn's WebSocket support.
     "websockets",
+    "sympy>=1.14",
+]
+deploy = [
+    "modal>=1.7",
 ]
 
 # PyPI only has source tarballs for these, which compile CUDA kernels at install

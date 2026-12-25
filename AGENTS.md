@@ -73,8 +73,8 @@ risks. Most importantly, evaluation must still use real handwriting.
 ## Repository State
 
 Early scaffold — Python 3.13, managed with `uv`. All dependencies are
-optional extras: `render` (Hershey-Fonts, Pillow), `model` and `demo`
-(anthropic, FastAPI, uvicorn, websockets).
+optional extras: `render` (Hershey-Fonts, Pillow), `model`, `demo`
+(anthropic, FastAPI, uvicorn, websockets) and `deploy` (modal).
 
 - [pyproject.toml](pyproject.toml) — project metadata
 - [main.py](main.py) — placeholder entry point
@@ -329,9 +329,24 @@ optional extras: `render` (Hershey-Fonts, Pillow), `model` and `demo`
   the user's own ink (`--style-guidance`). The heuristics (line splitting,
   cutting the reply into chunks, laying chunks out by their typeset boxes,
   placing the reply)
-  are in [demo_heuristics.py](scripts/demo_heuristics.py). The Claude step
+  are in [demo_heuristics.py](scripts/demo_heuristics.py). The model does
+  no math itself: it has an `evaluate` tool that runs a SymPy expression
+  through [math_solver.py](scripts/math_solver.py) (a whitelisted worker
+  process with a timeout) and gives its reply through an `answer` tool. A
+  kept suggestion is re-read as the LaTeX it was written from, not by the
+  recognizer. The Claude step
   needs the `demo` extra (`anthropic`) and `ANTHROPIC_API_KEY` in `.env`
-  (copy `.env.example`) or the shell.
+  (copy `.env.example`) or the shell. With `--llm-url`, an OpenAI-compatible
+  server (vLLM, started with `--enable-auto-tool-choice --tool-call-parser
+  hermes`) answers instead of Claude.
+- [modal_app.py](scripts/modal_app.py) — hosts the demo on Modal (`deploy`
+  extra; its docstring has the commands): a T4 container runs the demo
+  server, with the checkpoints in a private volume, and a Modal Model API
+  (hosted Qwen4 35B A3B, billed per token, `LLM_API_KEY`) answers in place of
+  Claude.
+  Visitors need `?key=<DEMO_KEY>` in the URL, and a page idle for 5 minutes
+  is disconnected until the next pen-down, so the container can stop.
+  Changing `DEMO_KEY` or `LLM_API_KEY` in `.env` takes a redeploy.
 - Environment: uv on the host, with `.venv` synced to `uv.lock` (uv fetches
   Python 3.13 itself). The host needs a C compiler, because Triton builds its
   kernel launchers at runtime. The `model` extra pins torch 2.9 and prebuilt
