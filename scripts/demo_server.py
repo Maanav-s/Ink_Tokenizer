@@ -189,6 +189,8 @@ ANSWER_TOOL = {"name": "answer", "description": "Give your reply and where it go
 # Rounds of evaluate before the model must answer.
 MAX_SOLVES = 2
 LLM_ATTEMPTS = 3
+# A hosted Qwen4 at times ends a value with the markup its tool calls are written in (2</parameter>).
+TOOL_MARKUP = re.compile(r"</?(?:parameter|function|tool_call|answer|latex)\b.*", re.DOTALL)
 # Never handwritten: a reply holding one of these has a solver call written into it instead of sent to
 # evaluate. Functions that are also written by hand (sin, sqrt, det, ...) are left out.
 SOLVER_CALL = re.compile(r"\b(?:solve|integrate|Integral|diff|Derivative|summation|Sum|Product|limit|Limit|"
@@ -492,7 +494,7 @@ class Demo:
             if answer is not None:
                 # A hosted model isn't held to the schema: it may leave a field out, or write the line as text.
                 reply = {"latex": "", "place": "continue", "line": 0, **json.loads(answer["function"]["arguments"])}
-                return {**reply, "line": int(reply["line"])}
+                return {**reply, "latex": TOOL_MARKUP.sub("", reply["latex"]), "line": int(reply["line"])}
             messages.append({"role": "assistant", "content": message.get("content") or "", "tool_calls": calls})
             for c in calls:
                 expr = json.loads(c["function"]["arguments"]).get("expr", "")
