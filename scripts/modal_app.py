@@ -44,6 +44,11 @@ models = modal.Volume.from_name("ink-demo-models")
 
 
 @app.function(
+    # Next to the LLM: from the default us-east each of its answers took 0.3 s longer. Modal bills 1.75x
+    # for a pinned region.
+    region="us-west",
+    # Fixed when a function is first deployed: changing it takes a new function name, so a new address.
+    routing_region="us-west",
     gpu="T4",
     cpu=2,
     memory=8192,
@@ -57,7 +62,7 @@ models = modal.Volume.from_name("ink-demo-models")
 )
 @modal.concurrent(max_inputs=50)
 @modal.web_server(PORT, startup_timeout=3 * MINUTES)
-def demo():
+def web():
     subprocess.Popen([
         "python", "/app/scripts/demo_server.py", "--host", "0.0.0.0", "--port", str(PORT),
         "--student", f"{MODELS}/student.pt", "--recognizer", f"{MODELS}/recognizer.pt",

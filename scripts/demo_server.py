@@ -12,6 +12,7 @@ messages:
     {"type": "set", "strokes": [...], "user": [bool]}                   the whole board (erase, undo, ...)
     {"type": "suggest", "id", "board_width", "style": bool, "instruction": str | null}
     {"type": "cancel"}                                                  the pen is down again
+    {"type": "log_ink", "strokes": [...], ...}                          print the board to the log ("Send ink")
   server -> page
     {"type": "lines", "lines": [{"latex", "box", "strokes": [stroke indices]}], "current": k, "read_ms"}
     {"type": "reply", "id", "latex", "place", "line", "calls": [{"code", "result"}], "llm_ms"}
@@ -19,6 +20,7 @@ messages:
     {"type": "error", "message", "id"?}
     {"type": "done", "id"}                                              the last message for a suggest
     {"type": "llm", "ready": bool}                                      on connecting, and once the LLM is up
+    {"type": "logged", "strokes": n}                                    the answer to "log_ink"
     {"type": "closing", "reason": "key" | "idle"}                       the page should not reconnect by itself
 
 "user" marks the writer's own strokes (not kept suggestions), which "style" writes the reply
@@ -144,7 +146,10 @@ write the next line of the pattern;
 - anything else is finished, and you suggest nothing. That covers a definition or
 formula (y=mx+b), a value (t=3), a solved equation, a lone expression, and any words or title. Do not
 differentiate, integrate, rearrange, name, explain or continue it: the user has not asked.
-Most pauses are of the last kind."""
+Most pauses are of the last kind.
+
+The user is waiting with the pen in hand, so think in a sentence or two at most, then answer. For anything you
+cannot do at once in your head, go straight to the tool rather than working it out."""
 
 # Handwritten, \cos is just the letters cos, and the student has no tokens for these commands.
 OPERATOR_NAMES = {"sin", "cos", "tan", "cot", "sec", "csc", "arcsin", "arccos", "arctan", "sinh", "cosh",
@@ -574,6 +579,13 @@ class Session:
             self.user = list(message["user"])
         if kind in ("add", "set"):
             await self.read()
+        elif kind == "log_ink":
+            # A line per stroke, since log lines have a length limit.
+            strokes = message.pop("strokes")
+            print(f"INK {json.dumps({**message, 'count': len(strokes)})}", flush=True)
+            for i, stroke in enumerate(strokes):
+                print(f"INK-STROKE {i} {json.dumps(stroke)}", flush=True)
+            await self.send({"type": "logged", "strokes": len(strokes)})
         elif kind == "suggest":
             self.cancel()
             self.task = asyncio.create_task(self.suggest(message))
