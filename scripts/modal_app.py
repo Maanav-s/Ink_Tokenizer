@@ -1,13 +1,14 @@
 """Host the stylus demo (scripts/demo_server.py) on Modal.
 
-A small GPU container runs the demo server with the recognizer and the student, and a Modal Model
-API (a hosted open model, billed per token) answers in place of Claude. The LLM's python tool runs in
-a Modal Sandbox of its own (python_tool.py). The container stops SCALEDOWN after the last page is
-closed or idle, and the sandbox once it has been unused for 10 minutes.
+Visitors open a password page (demo_door.py), served by a small CPU container that is always on. Once
+they have given the password, their page connects to the demo itself: a small GPU container runs the
+demo server with the recognizer and the student, and a Modal Model API (a hosted open model, billed per
+token) answers in place of Claude. The LLM's python tool runs in a Modal Sandbox of its own
+(python_tool.py). The GPU container stops SCALEDOWN after the last page is closed or idle, and the
+sandbox once it has been unused for 10 minutes.
 
-From .env come the Modal token (MODAL_TOKEN_ID, MODAL_TOKEN_SECRET), DEMO_KEY, which visitors need
-in the URL as ?key=..., and LLM_API_KEY, a Modal proxy token as "<wk-...>.<ws-...>". Only the last
-two are uploaded.
+From .env come the Modal token (MODAL_TOKEN_ID, MODAL_TOKEN_SECRET), DEMO_PASSWORD, which visitors
+type, and LLM_API_KEY, a Modal proxy token as "<wk-...>.<ws-...>". Only the last two are uploaded.
 
 Usage (from the repository root, with the `demo` extra):
   uv run --env-file .env modal volume create ink-demo-models
@@ -19,6 +20,7 @@ Usage (from the repository root, with the `demo` extra):
   uv run --env-file .env modal deploy scripts/modal_app.py
   uv run --env-file .env modal app stop ink-demo          # take it down
 """
+import os
 import subprocess
 
 import modal
@@ -39,6 +41,12 @@ image = (
     .add_local_dir("scripts", "/app/scripts", ignore=["**/__pycache__", "legacy_v0"])
     .add_local_dir("fonts", "/app/fonts")
 )
+door_image = (
+    modal.Image.debian_slim(python_version="3.13")
+    .uv_pip_install("fastapi==0.162.5")
+    .add_local_file("scripts/demo_door.py", "/root/demo_door.py")
+    .add_local_file("scripts/demo/index.html", "/root/index.html")
+)
 app = modal.App("ink-demo", image=image)
 models = modal.Volume.from_name("ink-demo-models")
 
@@ -53,7 +61,7 @@ models = modal.Volume.from_name("ink-demo-models")
     cpu=2,
     memory=8192,
     volumes={MODELS: models},
-    secrets=[modal.Secret.from_local_environ(["DEMO_KEY", "LLM_API_KEY"])],
+    secrets=[modal.Secret.from_local_environ(["DEMO_PASSWORD", "LLM_API_KEY"])],
     # Each visitor's board lives in the server's memory, and one GPU is the most this may bill.
     max_containers=1,
     scaledown_window=SCALEDOWN,
@@ -62,9 +70,29 @@ models = modal.Volume.from_name("ink-demo-models")
 )
 @modal.concurrent(max_inputs=50)
 @modal.web_server(PORT, startup_timeout=3 * MINUTES)
-def web():
+def board():
     subprocess.Popen([
         "python", "/app/scripts/demo_server.py", "--host", "0.0.0.0", "--port", str(PORT),
         "--student", f"{MODELS}/student.pt", "--recognizer", f"{MODELS}/recognizer.pt",
         "--llm-url", LLM_URL, "--llm-model", LLM, "--llm-effort", "low",
-        "--require-key", "--idle-minutes", "5"])
+        "--require-token", "--idle-minutes", "5"])
+
+
+# Named web because that was the demo's own function before the password page, so its address stays.
+@app.function(
+    image=door_image,
+    routing_region="us-west",
+    cpu=0.125,
+    memory=256,
+    secrets=[modal.Secret.from_local_environ(["DEMO_PASSWORD"])],
+    min_containers=1,
+    # One, so that wrong passwords are slowed down across all visitors.
+    max_containers=1,
+)
+@modal.concurrent(max_inputs=100)
+@modal.asgi_app()
+def web():
+    from demo_door import make_door
+
+    with open("/root/index.html", encoding="utf-8") as f:
+        return make_door(f.read(), os.environ["DEMO_PASSWORD"], board.get_web_url())

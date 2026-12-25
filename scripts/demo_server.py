@@ -24,7 +24,7 @@ messages:
     {"type": "done", "id"}                                              the last message for a suggest
     {"type": "llm", "ready": bool}                                      on connecting, and once the LLM is up
     {"type": "logged", "strokes": n}                                    the answer to "log_ink"
-    {"type": "closing", "reason": "key" | "idle"}                       the page should not reconnect by itself
+    {"type": "closing", "reason": "token" | "idle"}                       the page should not reconnect by itself
 
 "user" marks the writer's own strokes (not kept suggestions), which "style" writes the reply
 in. In autocomplete mode Claude suggests what comes next: the rest of line k, the one written
@@ -57,7 +57,7 @@ reply that uses other tokens is refused rather than written. The LLM has one too
 needs a Modal token), and decides itself whether and how to use it. With --llm-url, an OpenAI-compatible
 server (vLLM, or a hosted one with its key in LLM_API_KEY) answers instead of Claude, with the same prompt.
 
-scripts/modal_app.py hosts it on Modal, with --require-key (the page's URL must carry ?key=<DEMO_KEY>)
+scripts/modal_app.py hosts it on Modal, behind a password page (demo_door.py), with --require-token
 and --idle-minutes (a page nobody writes on is disconnected until the next pen-down).
 
 Usage: python scripts/demo_server.py --student models/student/<style run>/checkpoint.pt
@@ -66,7 +66,6 @@ Usage: python scripts/demo_server.py --student models/student/<style run>/checkp
 """
 import argparse
 import asyncio
-import hmac
 import json
 import os
 import re
@@ -81,6 +80,7 @@ import uvicorn
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
 
+from demo_door import token_valid
 from demo_heuristics import (PLACES, SPACING, chunk_tokens, drop_unmatched_braces, layout_chunks, line_box,
                              place_correction, place_reply, room, split_lines, split_reply, to_latex,
                              visible_braces)
@@ -739,7 +739,7 @@ class Session:
                              "write_ms": ms(start)})
 
 
-def make_app(demo, key=None, idle_seconds=None):
+def make_app(demo, password=None, idle_seconds=None):
     app = FastAPI()
 
     @app.get("/", response_class=HTMLResponse)
@@ -749,11 +749,11 @@ def make_app(demo, key=None, idle_seconds=None):
 
     @app.websocket("/ws")
     async def board(ws: WebSocket):
-        # Accepted before the key is checked, since a browser can't see why a handshake was refused. The
+        # Accepted before the token is checked, since a browser can't see why a handshake was refused. The
         # reason is a message because Modal's proxy replaces close codes.
         await ws.accept()
-        if key is not None and not hmac.compare_digest(ws.query_params.get("key", "").encode(), key.encode()):
-            await ws.send_json({"type": "closing", "reason": "key"})
+        if password is not None and not token_valid(ws.query_params.get("token", ""), password):
+            await ws.send_json({"type": "closing", "reason": "token"})
             await ws.close()
             return
         session = Session(demo, ws)
@@ -792,17 +792,18 @@ if __name__ == "__main__":
     ap.add_argument("--steps", type=int, help="Euler steps the student samples with (default: the checkpoint's)")
     ap.add_argument("--style-guidance", type=float, default=1.0,
                     help="style guidance scale for a style student (see sample_style.py)")
-    ap.add_argument("--require-key", action="store_true",
-                    help="only serve pages opened with ?key=<DEMO_KEY>, from the environment or .env")
+    ap.add_argument("--require-token", action="store_true",
+                    help="only serve pages with a token from demo_door.py, signed with DEMO_PASSWORD (from the "
+                         "environment or .env)")
     ap.add_argument("--idle-minutes", type=float, help="disconnect a page after this long without a message")
     args = ap.parse_args()
     load_env(ENV_FILE)
-    key = os.environ["DEMO_KEY"] if args.require_key else None
-    if key == "":
-        ap.error("DEMO_KEY is empty")
+    password = os.environ.get("DEMO_PASSWORD", "") if args.require_token else None
+    if password == "":
+        ap.error("DEMO_PASSWORD is empty")
     idle_seconds = args.idle_minutes * 60 if args.idle_minutes else None
     demo = Demo(args)
     print(f"serving on http://{args.host}:{args.port}", flush=True)
     # Modal's proxy drops a connection that sends compressed frames.
-    uvicorn.run(make_app(demo, key, idle_seconds), host=args.host, port=args.port, log_level="warning",
+    uvicorn.run(make_app(demo, password, idle_seconds), host=args.host, port=args.port, log_level="warning",
                 ws_per_message_deflate=False)

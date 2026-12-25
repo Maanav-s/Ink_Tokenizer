@@ -81,6 +81,8 @@
 <div id="status"></div>
 
 <script>
+// {url, token} of the demo server when it is hosted apart from this page: demo_door.py fills it in.
+const SERVER = null;
 const board = document.getElementById("board");
 const status = document.getElementById("status");
 const mode = document.getElementById("mode");
@@ -482,7 +484,7 @@ let synced = [];
 // The suggestion in progress: {id, started}. Its id is edits when it was asked for.
 let pending = null;
 let readMs = 0;
-// Why the server is about to close the connection ("key" or "idle"), if it said so.
+// Why the server is about to close the connection ("token" or "idle"), if it said so.
 let closing = null;
 // Disconnected for being idle, which lets the host shut the server down until the next pen-down.
 let asleep = false;
@@ -509,8 +511,9 @@ function setServer(state, text) {
 }
 
 function connect() {
-  setServer("loading", "Connecting to server…");
-  socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws${location.search}`);
+  setServer("loading", SERVER ? "Starting the demo, about 20 s…" : "Connecting to server…");
+  socket = new WebSocket(SERVER ? `${SERVER.url}?token=${encodeURIComponent(SERVER.token)}`
+                                : `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
   closing = null;
   socket.onopen = () => {
     // A new connection is a new board on the server.
@@ -522,8 +525,8 @@ function connect() {
   socket.onclose = () => {
     if (pending) finish(pending.id);
     setServer("", closing === "idle" ? "Server asleep" : "Not connected");
-    if (closing === "key") {
-      setStatus("this link has no valid key; ask for the full link", true);
+    if (closing === "token") {
+      setStatus("the password has changed or expired; reload the page to enter it", true);
       return;
     }
     if (closing === "idle") {

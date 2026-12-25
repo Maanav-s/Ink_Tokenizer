@@ -356,9 +356,11 @@ optional extras: `render` (Hershey-Fonts, Pillow), `model` and `demo`
   server, with the checkpoints in a private volume, and a Modal Model API
   (hosted Qwen4 35B A3B, billed per token, `LLM_API_KEY`) answers in place of
   Claude.
-  Visitors need `?key=<DEMO_KEY>` in the URL, and a page idle for 5 minutes
+  Visitors open a password page ([demo_door.py](scripts/demo_door.py), a small
+  CPU container that is always on); the GPU container only starts once the
+  password (`DEMO_PASSWORD`) is given, and a page idle for 5 minutes
   is disconnected until the next pen-down, so the container can stop.
-  Changing `DEMO_KEY`, `LLM_API_KEY` or the Modal token in `.env` takes a
+  Changing `DEMO_PASSWORD` (which logs everyone out), `LLM_API_KEY` or the Modal token in `.env` takes a
   redeploy. It runs in us-west, next to the LLM, which saves about 0.5 s per
   suggestion at 1.75x Modal's base price.
 - Environment: uv on the host, with `.venv` synced to `uv.lock` (uv fetches
