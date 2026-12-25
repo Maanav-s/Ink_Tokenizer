@@ -24,9 +24,7 @@ demo = [
     "uvicorn",
     # uvicorn's WebSocket support.
     "websockets",
-    "sympy>=1.14",
-]
-deploy = [
+    # Runs the LLM's python tool in a Modal Sandbox (scripts/python_tool.py).
     "modal>=1.7",
 ]
 

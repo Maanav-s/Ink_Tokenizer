@@ -495,9 +495,9 @@ function receive(message) {
   const fresh = pending && message.id === pending.id && edits === message.id;
   if (message.type === "reply" && fresh) {
     pending.llmMs = message.llm_ms;
-    const solves = (message.solves || []).map(s => `   [SymPy ${s.expr} → ${s.result}]`).join("");
+    const calls = message.calls.map(c => `   [python: ${c.code} → ${c.result}]`).join("");
     document.getElementById("reply").textContent =
-      (message.latex && `${message.latex}   (${message.place} line ${message.line + 1})`) + solves;
+      (message.latex && `${message.latex}   (${message.place} line ${message.line + 1})`) + calls;
     setStatus(message.latex ? "writing…" : `no suggestion · LLM ${message.llm_ms} ms`);
   } else if (message.type === "ink" && fresh) {
     document.getElementById("chunks").textContent =

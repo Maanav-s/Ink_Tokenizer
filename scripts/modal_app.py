@@ -1,14 +1,15 @@
 """Host the stylus demo (scripts/demo_server.py) on Modal.
 
 A small GPU container runs the demo server with the recognizer and the student, and a Modal Model
-API (a hosted open model, billed per token) answers in place of Claude. The container stops
-SCALEDOWN after the last page is closed or idle.
+API (a hosted open model, billed per token) answers in place of Claude. The LLM's python tool runs in
+a Modal Sandbox of its own (python_tool.py). The container stops SCALEDOWN after the last page is
+closed or idle, and the sandbox once it has been unused for 10 minutes.
 
 From .env come the Modal token (MODAL_TOKEN_ID, MODAL_TOKEN_SECRET), DEMO_KEY, which visitors need
 in the URL as ?key=..., and LLM_API_KEY, a Modal proxy token as "<wk-...>.<ws-...>". Only the last
 two are uploaded.
 
-Usage (from the repository root, with the `deploy` extra):
+Usage (from the repository root, with the `demo` extra):
   uv run --env-file .env modal volume create ink-demo-models
   uv run --env-file .env modal volume put ink-demo-models <checkpoint.pt> /student.pt
   uv run --env-file .env modal volume put ink-demo-models <checkpoint.pt> /recognizer.pt

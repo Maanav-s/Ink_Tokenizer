@@ -73,8 +73,8 @@ risks. Most importantly, evaluation must still use real handwriting.
 ## Repository State
 
 Early scaffold — Python 3.13, managed with `uv`. All dependencies are
-optional extras: `render` (Hershey-Fonts, Pillow), `model`, `demo`
-(anthropic, FastAPI, uvicorn, websockets) and `deploy` (modal).
+optional extras: `render` (Hershey-Fonts, Pillow), `model` and `demo`
+(anthropic, FastAPI, uvicorn, websockets, modal).
 
 - [pyproject.toml](pyproject.toml) — project metadata
 - [main.py](main.py) — placeholder entry point
@@ -329,18 +329,21 @@ optional extras: `render` (Hershey-Fonts, Pillow), `model`, `demo`
   the user's own ink (`--style-guidance`). The heuristics (line splitting,
   cutting the reply into chunks, laying chunks out by their typeset boxes,
   placing the reply)
-  are in [demo_heuristics.py](scripts/demo_heuristics.py). The model does
-  no math itself: it has an `evaluate` tool that runs a SymPy expression
-  through [math_solver.py](scripts/math_solver.py) (a whitelisted worker
-  process with a timeout) and gives its reply through an `answer` tool. A
+  are in [demo_heuristics.py](scripts/demo_heuristics.py). The model has
+  one optional tool, `python` ([python_tool.py](scripts/python_tool.py): SymPy
+  and NumPy in a Modal Sandbox, without network or keys; it needs
+  `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` in `.env`), and decides itself
+  when to use it: keep it that way rather than adding rules or forced calls. A
   kept suggestion is re-read as the LaTeX it was written from, not by the
   recognizer. The Claude step
   needs the `demo` extra (`anthropic`) and `ANTHROPIC_API_KEY` in `.env`
   (copy `.env.example`) or the shell. With `--llm-url`, an OpenAI-compatible
-  server (vLLM, started with `--enable-auto-tool-choice --tool-call-parser
-  hermes`) answers instead of Claude.
-- [modal_app.py](scripts/modal_app.py) — hosts the demo on Modal (`deploy`
-  extra; its docstring has the commands): a T4 container runs the demo
+  server (for vLLM, start it with `--enable-auto-tool-choice` and the
+  model's `--tool-call-parser`) answers instead of Claude, replying in plain
+  text (place and line, then the LaTeX): asked for JSON, Qwen4 never called
+  the tool and garbled backslashes.
+- [modal_app.py](scripts/modal_app.py) — hosts the demo on Modal (its
+  docstring has the commands): a T4 container runs the demo
   server, with the checkpoints in a private volume, and a Modal Model API
   (hosted Qwen4 35B A3B, billed per token, `LLM_API_KEY`) answers in place of
   Claude.

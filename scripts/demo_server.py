@@ -14,7 +14,7 @@ messages:
     {"type": "cancel"}                                                  the pen is down again
   server -> page
     {"type": "lines", "lines": [{"latex", "box", "strokes": [stroke indices]}], "current": k, "read_ms"}
-    {"type": "reply", "id", "latex", "place", "line", "llm_ms"}
+    {"type": "reply", "id", "latex", "place", "line", "calls": [{"code", "result"}], "llm_ms"}
     {"type": "ink", "id", "strokes": [...], "chunks": [...], "styled": bool, "write_ms"}
     {"type": "error", "message", "id"?}
     {"type": "done", "id"}                                              the last message for a suggest
@@ -47,7 +47,8 @@ back placed there at the user's size (demo_heuristics.place_reply).
 
 The server needs the `demo` extra and ANTHROPIC_API_KEY, from the shell or
 from a .env at the repository root (see .env.example). Claude is told the student's vocabulary, and a
-reply that uses other tokens is refused rather than written. With --llm-url, an OpenAI-compatible
+reply that uses other tokens is refused rather than written. The LLM has one tool, python (python_tool.py, which
+needs a Modal token), and decides itself whether and how to use it. With --llm-url, an OpenAI-compatible
 server (vLLM, or a hosted one with its key in LLM_API_KEY) answers instead of Claude, with the same prompt.
 
 scripts/modal_app.py hosts it on Modal, with --require-key (the page's URL must carry ?key=<DEMO_KEY>)
@@ -77,8 +78,8 @@ from fastapi.responses import HTMLResponse
 from demo_heuristics import (PLACES, SPACING, chunk_tokens, drop_unmatched_braces, layout_chunks, line_box,
                              place_reply, room, split_lines, split_reply, to_latex, visible_braces)
 from ink_corpus import MAX_TEXT, PAD, char_tokens, split_text
-from math_solver import SOLVER_NAMES, Solver
 from mathwriting_corpus import to_offsets
+from python_tool import PythonTool
 from recognizer_model import Recognizer, ink_positions
 from sample_student import load_model
 from spline_corpus import fit_ink
@@ -87,17 +88,8 @@ from style_flow_model import StyleSplineFlowStudent
 PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "demo", "index.html")
 ENV_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
 
-SOLVER = """You have a tool, evaluate, that runs a computer algebra system (SymPy) on an expression and returns
-its value as LaTeX. Use it for anything that has to be worked out (a value, an integral, a derivative, a sum, a
-limit, solving, factoring, expanding, simplifying, arithmetic past the trivial): translate the math symbol for
-symbol into a SymPy expression and never work out any part of it yourself. The expression is Python code, never
-LaTeX: no backslashes, no braces, no equals sign; use ** for powers, * for products, Rational(1, 3) for exact
-fractions, Eq(a, b) for an equation, and only these functions and constants: {solver_names}. Put the value it
-returns into your reply (never the expression itself, which would be written onto the board as code),
-written as the user would write it: the solutions of an equation go on a new
-line below it, as x=2,\\,x=3, not as a bare list after it, unless the user has already started that line (as
-with x=), when only the values go after what they wrote. A reply with nothing to work out (a bracket, a pattern, words) needs no evaluate.
-Then give your reply.
+TOOLS = """You have a python tool, with SymPy and NumPy loaded, for anything you would rather compute than work out in
+your head. When and how you use it is up to you; a late answer is better than a wrong one.
 """
 
 VOCABULARY = """Your whole reply is handwritten onto the board exactly as you send it, so work silently: never
@@ -121,10 +113,9 @@ over several lines with newlines (not \\\\).
 INSTRUCTION = """The user handwrote on a whiteboard, and a recognizer read each line of it as the LaTeX below, one
 line of writing per line; words come as \\text{{...}}. Follow the user's instruction and reply with LaTeX and
 nothing else: no $ signs, no code fences. Put each line you would handwrite on its own line of the reply
-(separate them with newlines), keep lines short, and write any words inside \\text{{...}}. """ + PLACEMENT + SOLVER + VOCABULARY + """
+(separate them with newlines), keep lines short, and write any words inside \\text{{...}}. """ + PLACEMENT + TOOLS + VOCABULARY + """
 
-Your reply holds the result: after evaluate returns a value, write that value. Never reply with only an = sign,
-or with the problem written out again without its result."""
+Your reply holds the result. Never reply with only an = sign, or with the problem written out again without its result."""
 
 AUTOCOMPLETE = """The user is handwriting on a whiteboard, and a recognizer read each line written so far as the
 LaTeX below; words come as \\text{{...}}. They paused, and you suggest what they would most likely write next,
@@ -143,14 +134,14 @@ suggestion costs little, an unwanted one interrupts. When the line the user is w
 the suggestion is only what goes after it, continuing that line: never write what is already there again or move
 to a new line. For example, for \\int_{{0}}^{{2}}x^{{3}}\\,dx= the whole reply is 4, and for x= written under 2x=4 it
 is 2, not x=2.
-""" + PLACEMENT + SOLVER + VOCABULARY + """
+""" + PLACEMENT + TOOLS + VOCABULARY + """
 
 Before anything else, look at the line the user is writing and decide whether it is unfinished:
 - it ends in =, in an operator or in a comma of a list, or it has an open bracket: finish it, with only the
 missing part (for an open bracket, just the bracket; for a list, just the next item);
 - it is finished, but at least two earlier lines and it follow the same pattern (f(1)=.., f(2)=.., f(3)=..):
 write the next line of the pattern;
-- anything else is finished, and you suggest nothing, at once and without evaluate. That covers a definition or
+- anything else is finished, and you suggest nothing. That covers a definition or
 formula (y=mx+b), a value (t=3), a solved equation, a lone expression, and any words or title. Do not
 differentiate, integrate, rearrange, name, explain or continue it: the user has not asked.
 Most pauses are of the last kind."""
@@ -165,36 +156,26 @@ SIZING = {"\\left", "\\right", "\\big", "\\Big", "\\bigg", "\\Bigg", "\\bigl", "
 # Corpus wrappers that select a hand other than the human one.
 HIDDEN_TOKENS = {"\\typeset"}
 
-# At low effort Claude sometimes works the answer out in its reply; fixed fields leave no room for that.
-REPLY_FORMAT = {"type": "json_schema", "schema": {"type": "object",
-                                                  "properties": {"latex": {"type": "string"},
-                                                                 "place": {"type": "string", "enum": list(PLACES)},
-                                                                 "line": {"type": "integer"}},
-                                                  "required": ["latex", "place", "line"],
-                                                  "additionalProperties": False}}
-
-EVALUATE_TOOL = {"name": "evaluate", "description": "Evaluate a SymPy expression; returns its value as LaTeX, or an error.",
-                 "schema": {"type": "object", "properties": {"expr": {"type": "string"}}, "required": ["expr"],
-                            "additionalProperties": False}}
-# Described field by field: given the bare schema as a tool, Qwen put every reply on the end of the line.
-ANSWER_TOOL = {"name": "answer", "description": "Give your reply and where it goes on the board.", "schema": {
-    **REPLY_FORMAT["schema"], "properties": {
+# Fixed fields, since a model at times explains itself in a free-form reply.
+REPLY_FORMAT = {"type": "json_schema", "schema": {
+    "type": "object", "required": ["latex", "place", "line"], "additionalProperties": False, "properties": {
         "latex": {"type": "string", "description": "The LaTeX handwritten onto the board, \"\" for no suggestion."},
-        "place": {"type": "string", "enum": list(PLACES), "description":
-                  "continue: on that line, right after where it ends (a right-hand side, the rest of a term; "
-                  "always for the value after a line that ends in an equals sign). "
-                  "below: a new line under it (the next step, the next item of a pattern, an answer that is not "
-                  "the rest of the line). above, right, left: beside it."},
+        "place": {"type": "string", "enum": list(PLACES)},
         "line": {"type": "integer", "description": "The number of the line it is placed relative to."}}}}
-# Rounds of evaluate before the model must answer.
-MAX_SOLVES = 2
+# The same fields as text, for ask_local: asked for JSON, a hosted Qwen4 never calls the tool, and it
+# leaves the backslashes of LaTeX unescaped.
+REPLY_TEXT = """
+
+Format of your reply: the first line is the place and the line number, such as "continue 1" or "below 2", and the
+LaTeX follows from the second line on. To suggest nothing, reply with just the word nothing."""
+REPLY_PATTERN = re.compile(rf"\s*({'|'.join(PLACES)}) (?:line )?(\d+)[ \t]*(?:\n(.*))?", re.DOTALL)
+PYTHON_TOOL = {"name": "python", "description": "Run Python code and return what it prints and the value of its last "
+               "expression. `from sympy import *` is done; numpy is np. Calls share no state.",
+               "schema": {"type": "object", "properties": {"code": {"type": "string"}}, "required": ["code"],
+                          "additionalProperties": False}}
+# Requests per reply, so that a model that keeps calling the tool ends at some point.
+MAX_ROUNDS = 8
 LLM_ATTEMPTS = 3
-# A hosted Qwen4 at times ends a value with the markup its tool calls are written in (2</parameter>).
-TOOL_MARKUP = re.compile(r"</?(?:parameter|function|tool_call|answer|latex)\b.*", re.DOTALL)
-# Never handwritten: a reply holding one of these has a solver call written into it instead of sent to
-# evaluate. Functions that are also written by hand (sin, sqrt, det, ...) are left out.
-SOLVER_CALL = re.compile(r"\b(?:solve|integrate|Integral|diff|Derivative|summation|Sum|Product|limit|Limit|"
-                         r"factor|expand|simplify|cancel|apart|together|Eq|Rational|Matrix)\(|\*\*")
 
 
 def load_env(path):
@@ -244,9 +225,7 @@ class Demo:
             train_args = student_ckpt["args"]
             self.refs, self.ref_points = train_args["refs"], train_args["ref_points"]
         self.client = None
-        self.solver = Solver()
-        # Sessions ask from their own threads, and the solver is one worker process.
-        self.solver_lock = threading.Lock()
+        self.python = PythonTool()
         print(f"student: {args.student} ({student_ckpt.get('architecture')}, step {student_ckpt.get('step')}); "
               f"recognizer: {args.recognizer} (step {rec_ckpt.get('step')})", flush=True)
 
@@ -324,8 +303,7 @@ class Demo:
             return {"latex": "", "place": "below", "line": current}
         prompt = AUTOCOMPLETE if instruction is None else INSTRUCTION
         vocabulary = [t for t in self.student_token if t not in HIDDEN_TOKENS and not t.isspace()]
-        system = prompt.format(max_text=MAX_TEXT, vocabulary="\n".join(vocabulary),
-                               solver_names=", ".join(SOLVER_NAMES))
+        system = prompt.format(max_text=MAX_TEXT, vocabulary="\n".join(vocabulary))
         content = "\n".join(
             f"Line {k + 1} (box left {b['left']:.0f}, top {b['top']:.0f}, right {b['right']:.0f}, "
             f"bottom {b['bottom']:.0f}; room for {after} symbols after it, {below} on a new line below it): "
@@ -335,76 +313,31 @@ class Demo:
             content += f"\n\nThe user is writing line {current + 1}."
         else:
             content = f"Instruction: {instruction}\n\n{content}"
-        solves = []
+        calls = []
         if self.llm_url:
-            reply = await asyncio.to_thread(self.ask_local, system, content, solves)
+            reply = await asyncio.to_thread(self.ask_local, system, content, calls)
         else:
-            reply = await self.ask_claude(system, content, solves)
-        reply["latex"] = await asyncio.to_thread(self.resolve_calls, reply["latex"], solves)
-        print(f"reply {reply['latex']!r} {reply['place']} line {reply['line']} solves={solves}", flush=True)
+            reply = await self.ask_claude(system, content, calls)
+        print(f"reply {reply['latex']!r} {reply['place']} line {reply['line']} calls={calls}", flush=True)
         reply_lines = [re.sub(r"^\$+|\$+$", "", line.strip().strip("`").strip()).strip()
                        for line in re.split(r"\n|\\\\", reply["latex"])]
         reply_lines = [to_latex(drop_unmatched_braces(split_text(line, self.tokenizer))) for line in reply_lines]
         reply["line"] = min(max(reply["line"] - 1, 0), len(lines) - 1)
-        if instruction is None:
-            reply_lines = self.finish_equals(reply, reply_lines, lines[current]["latex"], current)
-        # Qwen at times echoes a line that is already written, which suggests nothing.
-        written = {re.sub(r"\s", "", line["latex"]) for line in lines}
-        reply["latex"] = "\n".join(line for line in reply_lines
-                                   if line.strip() and re.sub(r"\s", "", line) not in written)
-        reply["solves"] = solves
+        reply["latex"] = "\n".join(line for line in reply_lines if line.strip())
+        reply["calls"] = calls
         return reply
 
-    def finish_equals(self, reply, reply_lines, written, current):
-        """Autocomplete for a line ending in an equals sign is the rest of that line. Qwen at times
-        writes the line out again (x=2 for x=) or puts the value on the line below; the part
-        already written is dropped and the reply continues the line."""
-        visible = lambda latex: [t for t in split_text(latex, self.tokenizer) if not t.isspace()]
-        typed = visible(written)
-        if not typed or typed[-1] != "=" or not reply_lines:
-            return reply_lines
-        first = visible(reply_lines[0])
-        if first[:len(typed)] == typed:
-            reply_lines = [to_latex(first[len(typed):])] + reply_lines[1:]
-            reply["place"], reply["line"] = "continue", current
-        elif len(reply_lines) == 1 and reply["line"] == current and reply["place"] == "below":
-            reply["place"] = "continue"
-        return reply_lines
-
-    def resolve_calls(self, latex, solves):
-        """The reply with any solver call written into it replaced by its value, or "" if one
-        can't be evaluated, so code never reaches the board."""
-        while (match := SOLVER_CALL.search(latex)):
-            if match.group() == "**":
-                return ""
-            depth, end = 0, None
-            for i in range(match.end() - 1, len(latex)):
-                depth += {"(": 1, ")": -1}.get(latex[i], 0)
-                if depth == 0:
-                    end = i + 1
-                    break
-            if end is None:
-                return ""
-            value = self.solve(latex[match.start():end], solves)
-            if value.startswith("error:"):
-                return ""
-            latex = latex[:match.start()] + value + latex[end:]
-        return latex
-
-    def solve(self, expr, solves):
-        """What evaluate returns to the model: the value as LaTeX, or the error. solves logs each call."""
+    def run_python(self, code, calls):
+        """The python tool's output. calls logs each call, which the page shows."""
         try:
-            with self.solver_lock:
-                result = self.solver(expr)
+            result = self.python(code)
         except Exception as e:
-            result = f"error: {e}"
-        solves.append({"expr": expr, "result": result})
+            result = f"the tool failed: {type(e).__name__}: {e}"
+        calls.append({"code": code, "result": result})
         return result
 
-    async def ask_claude(self, system, content, solves):
-        """The reply as a dict, from Claude: evaluate calls are answered until it replies in
-        REPLY_FORMAT, which it must on the last round. Claude Opus 5.5 refuses a forced tool call,
-        so the reply is structured output rather than an answer tool."""
+    async def ask_claude(self, system, content, calls):
+        """The reply as a dict (REPLY_FORMAT), from Claude, which may call the python tool first."""
         import anthropic
 
         if self.client is None:
@@ -413,19 +346,18 @@ class Demo:
         # Haiku has no server-side refusal fallback.
         fallback = {} if self.model.startswith("claude-haiku") else {
             "betas": ["server-side-fallback-2026-07-01"], "fallbacks": "default"}
-        tools = [{"name": EVALUATE_TOOL["name"], "description": EVALUATE_TOOL["description"],
-                  "input_schema": EVALUATE_TOOL["schema"], "strict": True}]
+        tools = [{"name": PYTHON_TOOL["name"], "description": PYTHON_TOOL["description"],
+                  "input_schema": PYTHON_TOOL["schema"], "strict": True}]
         messages = [{"role": "user", "content": content}]
-        for round in range(MAX_SOLVES + 1):
+        for _ in range(MAX_ROUNDS):
             response = await self.client.beta.messages.create(
                 model=self.model,
                 max_tokens=16000,
                 **fallback,
-                output_config={"effort": "low", "format": {"type": "json_schema", "schema": ANSWER_TOOL["schema"]}},
+                output_config={"effort": "low", "format": REPLY_FORMAT},
                 system=system,
                 messages=messages,
                 tools=tools,
-                tool_choice={"type": "none"} if round == MAX_SOLVES else {"type": "auto"},
             )
             if response.stop_reason == "refusal":
                 raise ValueError("Claude declined to answer")
@@ -436,7 +368,8 @@ class Demo:
             messages.append({"role": "assistant", "content": response.content})
             messages.append({"role": "user", "content": [
                 {"type": "tool_result", "tool_use_id": b.id,
-                 "content": await asyncio.to_thread(self.solve, b.input["expr"], solves)} for b in uses]})
+                 "content": await asyncio.to_thread(self.run_python, b.input["code"], calls)} for b in uses]})
+        raise ValueError(f"no answer after {MAX_ROUNDS} requests")
 
     def llm_ready(self):
         """Whether the LLM can answer yet: a local server takes minutes to load its model."""
@@ -455,8 +388,7 @@ class Demo:
         return urllib.request.Request(self.llm_url + path, body and json.dumps(body).encode(), headers)
 
     def complete(self, body):
-        """The LLM's message. Tried again on a server error, since a hosted Qwen4 at times fails with
-        one for a tool call it wrote badly, and once a rate limit has had a moment to pass."""
+        """The LLM's message, tried again after a server error or a rate limit."""
         for attempt in range(LLM_ATTEMPTS):
             try:
                 with urllib.request.urlopen(self.llm_request("/chat/completions", body), timeout=60) as response:
@@ -468,38 +400,38 @@ class Demo:
                 if e.code == 429:
                     time.sleep(1)
                 else:
-                    # At temperature 0 the same bad tool call could come back.
+                    # A hosted Qwen4 at times fails on a tool call it wrote badly; at temperature 0 it could again.
                     body = {**body, "temperature": 0.5}
             except urllib.error.URLError as e:
                 if isinstance(e.reason, ConnectionRefusedError):
                     raise ValueError("the LLM is not up; after a cold start it takes a few minutes") from e
                 raise
 
-    def ask_local(self, system, content, solves):
-        """The reply as a dict, from an OpenAI-compatible server such as vLLM, as ask_claude. A tool
-        call is always required, so vLLM holds every reply to a tool's schema while decoding. A
-        cancelled suggestion doesn't stop this request, but a local reply takes about a second."""
-        tools = [{"type": "function", "function": {"name": t["name"], "description": t["description"],
-                                                   "parameters": t["schema"]}} for t in (EVALUATE_TOOL, ANSWER_TOOL)]
-        messages = [{"role": "system", "content": system}, {"role": "user", "content": content}]
-        for round in range(MAX_SOLVES + 1):
-            body = {"model": self.llm_model, "max_tokens": 1500, "temperature": 0, "messages": messages,
-                    # Only the first answer call is read, and Qwen4 may split a reply over several.
-                    "reasoning_effort": self.llm_effort, "parallel_tool_calls": False,
-                    "tools": tools, "tool_choice": {"type": "function", "function": {"name": "answer"}}
-                    if round == MAX_SOLVES else "required"}
-            message = self.complete(body)
-            calls = message.get("tool_calls") or []
-            answer = next((c for c in calls if c["function"]["name"] == "answer"), None)
-            if answer is not None:
-                # A hosted model isn't held to the schema: it may leave a field out, or write the line as text.
-                reply = {"latex": "", "place": "continue", "line": 0, **json.loads(answer["function"]["arguments"])}
-                return {**reply, "latex": TOOL_MARKUP.sub("", reply["latex"]), "line": int(reply["line"])}
-            messages.append({"role": "assistant", "content": message.get("content") or "", "tool_calls": calls})
-            for c in calls:
-                expr = json.loads(c["function"]["arguments"]).get("expr", "")
-                messages.append({"role": "tool", "tool_call_id": c["id"], "content": self.solve(expr, solves)})
-        raise ValueError("the model gave no answer")
+    def ask_local(self, system, content, calls):
+        """The reply as a dict, from an OpenAI-compatible server, as ask_claude. A cancelled suggestion
+        doesn't stop the request in progress."""
+        messages = [{"role": "system", "content": system + REPLY_TEXT}, {"role": "user", "content": content}]
+        for _ in range(MAX_ROUNDS):
+            message = self.complete({
+                "model": self.llm_model, "max_tokens": 8000, "temperature": 0, "messages": messages,
+                "reasoning_effort": self.llm_effort,
+                "tools": [{"type": "function", "function": {
+                    "name": PYTHON_TOOL["name"], "description": PYTHON_TOOL["description"],
+                    "parameters": PYTHON_TOOL["schema"]}}]})
+            if not message.get("tool_calls"):
+                text = message["content"] or ""
+                if text.strip().lower() in ("", "nothing"):
+                    return {"latex": "", "place": "continue", "line": 0}
+                match = REPLY_PATTERN.fullmatch(text)
+                if match is None:
+                    raise ValueError(f"the model's reply names no place: {text[:100]!r}")
+                return {"latex": match[3] or "", "place": match[1], "line": int(match[2])}
+            messages.append({"role": "assistant", "content": message.get("content") or "",
+                             "tool_calls": message["tool_calls"]})
+            for call in message["tool_calls"]:
+                code = json.loads(call["function"]["arguments"]).get("code", "")
+                messages.append({"role": "tool", "tool_call_id": call["id"], "content": self.run_python(code, calls)})
+        raise ValueError(f"no answer after {MAX_ROUNDS} requests")
 
     def tokens(self, line):
         out, sized = [], False
@@ -749,8 +681,6 @@ if __name__ == "__main__":
     ap.add_argument("--llm-url", help="OpenAI-compatible endpoint to ask instead of Claude, e.g. vLLM's "
                                       "http://localhost:8001/v1")
     ap.add_argument("--llm-model", default="llm", help="model name the --llm-url server serves")
-    # Qwen4 at "low" is no slower than at "none", since it calls evaluate less, and it suggests less
-    # where nothing should be suggested.
     ap.add_argument("--llm-effort", default="low", help="how much the --llm-url model thinks: none, low, ...")
     ap.add_argument("--chunk-tokens", type=int, default=8,
                     help="most tokens (characters, for words) the student writes at once")
